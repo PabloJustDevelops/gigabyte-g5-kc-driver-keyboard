@@ -217,6 +217,11 @@ pub struct Panel {
     /// curve editor points, 5 × (temp °C, duty %)
     pub curve: [Point; 5],
     pub curve_dirty: bool,
+    /// Bumped on every curve edit. A save captures the revision (and
+    /// points) it sent; on completion `curve_dirty` is cleared only if
+    /// nothing was edited while the save was in flight, so an edit made
+    /// during the save stays visibly unsaved instead of being hidden.
+    pub curve_revision: u64,
     /// Which curve point the pointer is dragging on the graph, if any.
     pub curve_drag: Option<usize>,
 
@@ -258,6 +263,33 @@ pub fn clamp_curve_point(curve: &[Point], i: usize, temp: f32, duty: f32) -> Poi
     [t.round() as i32, d.round() as i32]
 }
 
+/// Whether the curve is still dirty after a save completes: only a
+/// save whose sent points *and* revision still match the current curve
+/// clears the flag. An edit made during the save (revision advanced,
+/// points changed) must stay visibly unsaved — the daemon holds the
+/// sent curve, not the one on screen.
+/// Snapshot max age, mirroring `SNAPSHOT_MAX_AGE` in `g5fan`: a reading
+/// older than this is a fossil ("the daemon died"), whatever the
+/// published `daemon`/`stale` booleans claim.
+pub const SNAPSHOT_MAX_AGE_S: f64 = 45.;
+
+/// Effective staleness of a snapshot, derived at paint/poll time from
+/// its age — not from the published booleans alone. The JSON `daemon`
+/// field describes whoever published the snapshot, not whether that
+/// publisher is still alive; the age is the liveness signal.
+pub fn snapshot_is_stale(fan: &RawFanStatus) -> bool {
+    fan.stale || fan.age_s > SNAPSHOT_MAX_AGE_S
+}
+
+pub fn curve_dirty_after_save(
+    sent: &[Point; 5],
+    sent_revision: u64,
+    current: &[Point; 5],
+    current_revision: u64,
+) -> bool {
+    sent != current || sent_revision != current_revision
+}
+
 fn fan_read_cached() -> Result<RawFanStatus, String> {
     let out = backend::run_fan_cli_unprivileged(&["status", "--cached", "--json"])?;
     serde_json::from_str(&out).map_err(|e| format!("could not parse `g5fan status --json`: {e}"))
@@ -269,43 +301,94 @@ type DoneSlot = std::sync::Arc<
     std::sync::Mutex<Option<Box<dyn Fn(&mut Panel, Result<String, String>) + Send>>>,
 >;
 
-/// Serialises CLI mutations within one domain (keyboard or fans).
+/// One queued CLI mutation: the steps to run in order, which CLI they
+/// belong to, where to apply the result, and the completion itself.
+struct QueuedJob {
+    steps: Vec<Vec<String>>,
+    fan: bool,
+    done: DoneSlot,
+    handle: AppHandle<Panel>,
+}
+
+struct GateState {
+    queue: std::collections::VecDeque<QueuedJob>,
+    pumping: bool,
+}
+
+/// Serialises CLI mutations within one domain (keyboard or fans) as a
+/// FIFO queue drained by a single pump task per domain.
 ///
-/// Task threads race: without a gate, two `manual` writes submitted in
-/// order (16, then 84) can execute in the opposite order — the stub
-/// pkexec at 120 ms recorded exactly that — leaving the hardware at the
-/// *older* value while the UI shows the newer setpoint. The gate gives
-/// last-wins semantics that are also true on the hardware:
+/// Task threads race: without serialisation, two writes submitted in
+/// order can execute in the opposite order on the hardware. The pump
+/// executes jobs strictly in arrival order — distinct actions are
+/// never discarded, however long an earlier one takes (a previous
+/// last-wins scheme silently dropped a queued "Save and use" entirely
+/// when a later manual write superseded it while it waited; the stub
+/// pkexec reproduced exactly that).
 ///
-/// * `exec_lock` is held across the whole CLI execution, so executions
-///   within a domain never overlap and a newer write cannot finish
-///   before an older one that already started.
-/// * A task that has not started executing yet re-checks `latest`
-///   after taking the lock: if a newer submission superseded it while
-///   it waited, it is skipped entirely instead of writing stale state.
-/// * Results are applied through the handle only while still latest.
+/// The only coalescing is of *equivalent* jobs (identical steps):
+/// when the pump claims the front job and an identical job is already
+/// queued behind it, the front one is redundant — the later copy will
+/// run at its own FIFO position with the same effect — so it is
+/// dropped. Different arguments are different jobs and always run.
 #[derive(Clone)]
 struct DomainGate {
-    exec_lock: std::sync::Arc<std::sync::Mutex<()>>,
-    latest: std::sync::Arc<std::sync::Mutex<u64>>,
+    inner: std::sync::Arc<std::sync::Mutex<GateState>>,
 }
 
 impl DomainGate {
     fn new() -> Self {
         Self {
-            exec_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
-            latest: std::sync::Arc::new(std::sync::Mutex::new(0)),
+            inner: std::sync::Arc::new(std::sync::Mutex::new(GateState {
+                queue: std::collections::VecDeque::new(),
+                pumping: false,
+            })),
         }
     }
 
-    fn submit(&self) -> u64 {
-        let mut latest = self.latest.lock().unwrap_or_else(|e| e.into_inner());
-        *latest = latest.wrapping_add(1);
-        *latest
+    /// Enqueue a job. Returns true when the caller must spawn the pump
+    /// (no pump is running); false when a running pump will drain it.
+    fn enqueue(&self, job: QueuedJob) -> bool {
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        state.queue.push_back(job);
+        if state.pumping {
+            false
+        } else {
+            state.pumping = true;
+            true
+        }
     }
 
-    fn is_latest(&self, seq: u64) -> bool {
-        *self.latest.lock().unwrap_or_else(|e| e.into_inner()) == seq
+    /// Claim the next job to execute, coalescing earlier duplicates of
+    /// a job that is also queued later (see `pop_front_coalescing`).
+    /// Marks the gate idle when the queue runs dry.
+    fn claim_next(&self) -> Option<QueuedJob> {
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let job = pop_front_coalescing(&mut state.queue, |a: &QueuedJob, b: &QueuedJob| {
+            a.steps == b.steps
+        });
+        if job.is_none() {
+            state.pumping = false;
+        }
+        job
+    }
+}
+
+/// Pop the front item, first dropping any front items that have an
+/// equivalent (`same`) item queued behind them: the later copy runs at
+/// its arrival position instead, so coalescing never reorders distinct
+/// work around the duplicate.
+fn pop_front_coalescing<T>(
+    queue: &mut std::collections::VecDeque<T>,
+    same: impl Fn(&T, &T) -> bool,
+) -> Option<T> {
+    loop {
+        let front = queue.front()?;
+        let duplicated = queue.iter().skip(1).any(|later| same(front, later));
+        let item = queue.pop_front();
+        if !duplicated {
+            return item;
+        }
     }
 }
 
@@ -317,12 +400,26 @@ impl Panel {
         // one cached CLI call (~30 ms).
         let kbd = kbd::current_state();
         let fan = fan_read_cached();
+        Self::from_parts(kbd, fan)
+    }
 
+    /// Initial state without spawning the fan CLI: file reads only.
+    /// Headless tests use this and inject their own fan fixture, so a
+    /// slow or missing `g5fan` on the test machine cannot stall or
+    /// skew them (the real `init` path is exercised by the app).
+    pub fn init_offline() -> Self {
+        Self::from_parts(
+            kbd::current_state(),
+            Err("offline panel (tests)".to_string()),
+        )
+    }
+
+    fn from_parts(kbd: KbState, fan: Result<RawFanStatus, String>) -> Self {
         // Seed the trend from the snapshot, so the first frame already has
         // something to draw rather than a flat line that fills in later.
         let mut history = History::new();
         if let Ok(snapshot) = fan.as_ref()
-            && !snapshot.stale
+            && !snapshot_is_stale(snapshot)
         {
             history.record(snapshot);
         }
@@ -368,6 +465,7 @@ impl Panel {
             duty: duty_seed,
             curve,
             curve_dirty: false,
+            curve_revision: 0,
             curve_drag: None,
             err: None,
             last_kbd_poll: f64::MIN / 2.,
@@ -431,7 +529,7 @@ impl Panel {
             Ok(status) => {
                 // A stale snapshot is a fossil, not a reading: keep it out
                 // of the history series and let the view label it as such.
-                if !status.stale {
+                if !snapshot_is_stale(&status) {
                     self.history.record(&status);
                 }
                 self.fan = Some(status);
@@ -515,6 +613,24 @@ impl Panel {
         self.run_action_steps(vec![args], fan, done);
     }
 
+    /// Drain one domain queue on a task thread: claim jobs in FIFO
+    /// order, execute each fully (all its steps) before claiming the
+    /// next, and apply each completion through the job's handle before
+    /// moving on. One pump per domain means hardware order always
+    /// matches submission order.
+    fn pump_domain(gate: DomainGate) {
+        while let Some(job) = gate.claim_next() {
+            let done = job.done.clone();
+            let result = Self::exec_steps(&job.steps, job.fan);
+            job.handle.update_if(move |s: &mut Panel, _tx: &mut Tx| {
+                if let Some(d) = done.lock().ok().and_then(|mut slot| slot.take()) {
+                    d(s, result);
+                }
+                true
+            });
+        }
+    }
+
     /// Run CLI steps off the UI thread, serialised within their domain
     /// (see `DomainGate`). Without a handle — headless tests — the steps
     /// run inline in submission order, which is already serial.
@@ -529,51 +645,34 @@ impl Panel {
         } else {
             self.kbd_gate.clone()
         };
-        let seq = gate.submit();
         let Some(handle) = self.handle.clone() else {
             let result = Self::exec_steps(&steps, fan);
             done(self, result);
             return;
         };
-        // The done closure must survive both moves (into the task, and
-        // back out if spawning fails), so it travels in a shared slot.
+        // The done closure must survive both moves (into the queue, and
+        // back out if spawning the pump fails), so it travels in a
+        // shared slot.
         let done_slot: DoneSlot = std::sync::Arc::new(std::sync::Mutex::new(Some(Box::new(done))));
-        let task_done = done_slot.clone();
-        let task_gate = gate.clone();
-        let task_steps = steps.clone();
-        let spawned = rune::task::spawn("cli action", move || {
-            // Hold the domain lock across the whole execution so writes
-            // in this domain never overlap or reorder on the hardware.
-            // A task superseded while waiting for the lock has not
-            // written anything yet: skip it (last-wins), and drop its
-            // completion with it.
-            let result = {
-                let _exec = task_gate
-                    .exec_lock
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                if task_gate.is_latest(seq) {
-                    Some(Self::exec_steps(&task_steps, fan))
-                } else {
-                    None
+        let job = QueuedJob {
+            steps,
+            fan,
+            done: done_slot,
+            handle,
+        };
+        if gate.enqueue(job) {
+            let task_gate = gate.clone();
+            let spawned = rune::task::spawn("cli queue pump", move || Self::pump_domain(task_gate));
+            if spawned.is_err() {
+                // No pump could start: drain inline on this thread,
+                // applying each completion directly. FIFO order is
+                // preserved by the same claim logic.
+                while let Some(next) = gate.claim_next() {
+                    let result = Self::exec_steps(&next.steps, next.fan);
+                    if let Some(d) = next.done.lock().ok().and_then(|mut slot| slot.take()) {
+                        d(self, result);
+                    }
                 }
-            };
-            if let Some(result) = result {
-                handle.update_if(move |s: &mut Panel, _tx: &mut Tx| {
-                    if !task_gate.is_latest(seq) {
-                        return false;
-                    }
-                    if let Some(d) = task_done.lock().ok().and_then(|mut slot| slot.take()) {
-                        d(s, result);
-                    }
-                    true
-                });
-            }
-        });
-        if spawned.is_err() {
-            let result = Self::exec_steps(&steps, fan);
-            if let Some(d) = done_slot.lock().ok().and_then(|mut slot| slot.take()) {
-                d(self, result);
             }
         }
     }
@@ -775,6 +874,14 @@ impl Panel {
         self.fan_action(&["manual", &duty]);
     }
 
+    /// Record a curve edit: bump the revision and mark unsaved. Every
+    /// mutation path (drag, arrow keys, preset load) goes through here
+    /// so a save in flight can tell whether the curve moved under it.
+    pub fn touch_curve(&mut self) {
+        self.curve_revision = self.curve_revision.wrapping_add(1);
+        self.curve_dirty = true;
+    }
+
     /// Write the edited curve and select custom, mirroring the old panel's
     /// "Save and use" button. Validation mirrors `g5fan curve set`.
     pub fn apply_curve(&mut self) {
@@ -783,19 +890,22 @@ impl Panel {
             self.err = Some(problem);
             return;
         }
+        let sent: [Point; 5] = self.curve;
+        let sent_revision = self.curve_revision;
         let mut set_args = vec!["curve".to_string(), "set".to_string()];
         set_args.extend(points.iter().map(|p| format!("{}:{}", p[0], p[1])));
-        // One operation, one domain sequence: `curve set` then `custom`
-        // run back to back under the fan gate. Chaining a second action
-        // from the completion (the old shape) let a newer global
-        // sequence suppress the `custom` step entirely.
+        // One gated FIFO operation: `curve set` then `custom` run back
+        // to back in the fan domain queue. The completion clears
+        // `curve_dirty` only if the curve was not edited during the
+        // save (see `curve_dirty_after_save`).
         self.run_action_steps(
             vec![set_args, vec!["custom".to_string()]],
             true,
-            |s, result| match result {
+            move |s, result| match result {
                 Ok(_) => {
                     s.err = None;
-                    s.curve_dirty = false;
+                    s.curve_dirty =
+                        curve_dirty_after_save(&sent, sent_revision, &s.curve, s.curve_revision);
                     s.spawn_fan_refresh();
                 }
                 Err(e) => s.err = Some(e),
@@ -1056,22 +1166,56 @@ mod tests {
     }
 
     #[test]
-    fn a_superseded_submission_is_skipped_before_it_executes() {
-        // The gate behind the pkexec-at-120ms reversal: two writes
-        // submitted back to back (16, then 84). If the first task only
-        // gets the lock after the second was submitted, it must see it
-        // is no longer latest and never write.
-        let gate = DomainGate::new();
-        let first = gate.submit();
-        let second = gate.submit();
-        assert!(!gate.is_latest(first));
-        assert!(gate.is_latest(second));
-        // Domains are independent: submitting in one never supersedes
-        // the other (the old global sequence could suppress `custom`).
-        let other = DomainGate::new();
-        let other_seq = other.submit();
-        assert!(other.is_latest(other_seq));
-        assert!(gate.is_latest(second));
+    fn fifo_claim_keeps_distinct_actions_and_coalesces_only_equivalents() {
+        // Distinct actions always run, in arrival order — the old
+        // last-wins gate silently dropped a queued curve save when a
+        // later manual write superseded it (stub pkexec repro).
+        let steps = |v: &str| -> Vec<Vec<String>> { vec![vec![v.to_string()]] };
+        type Queue = std::collections::VecDeque<Vec<Vec<String>>>;
+        let take = |q: &mut Queue| {
+            pop_front_coalescing(q, |a: &Vec<Vec<String>>, b: &Vec<Vec<String>>| a == b)
+        };
+        let mut q: Queue = [steps("manual 13"), steps("manual 87")].into();
+        assert_eq!(take(&mut q), Some(steps("manual 13")));
+        assert_eq!(take(&mut q), Some(steps("manual 87")));
+        assert_eq!(take(&mut q), None);
+        // An earlier duplicate of a later equivalent is coalesced away;
+        // the later copy runs at its own FIFO position instead, so
+        // [13, 87, 13] executes as [87, 13].
+        let mut q: Queue = [steps("manual 13"), steps("manual 87"), steps("manual 13")].into();
+        assert_eq!(take(&mut q), Some(steps("manual 87")));
+        assert_eq!(take(&mut q), Some(steps("manual 13")));
+        assert_eq!(take(&mut q), None);
+    }
+
+    #[test]
+    fn a_save_only_clears_dirty_when_nothing_was_edited_during_it() {
+        // Temis' repro: the CLI saved P5 95:100, but the user dragged it
+        // to 94 during the save; the panel must keep showing unsaved.
+        let sent: [Point; 5] = [[50, 25], [65, 40], [75, 60], [85, 80], [95, 100]];
+        let mut edited = sent;
+        edited[4] = [94, 100];
+        assert!(curve_dirty_after_save(&sent, 3, &edited, 4));
+        // Same points but a later revision still counts as edited
+        // (touched and restored): stay dirty rather than guess.
+        assert!(curve_dirty_after_save(&sent, 3, &sent, 4));
+        // Untouched during the save: cleared.
+        assert!(!curve_dirty_after_save(&sent, 3, &sent, 3));
+    }
+
+    #[test]
+    fn staleness_is_derived_from_age_not_the_published_booleans() {
+        // A fossil whose JSON still claims daemon=true / stale=false
+        // must read stale from its age alone (g5fan's 45 s threshold).
+        let mut fossil = snapshot(50, 2000, 50);
+        fossil.daemon = true;
+        fossil.stale = false;
+        fossil.age_s = SNAPSHOT_MAX_AGE_S + 1.;
+        assert!(snapshot_is_stale(&fossil));
+        let mut fresh = snapshot(50, 2000, 50);
+        fresh.age_s = 5.;
+        fresh.stale = false;
+        assert!(!snapshot_is_stale(&fresh));
     }
 
     #[test]

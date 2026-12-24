@@ -562,7 +562,7 @@ pub fn curve_graph(s: &Panel, w: f32, h: f32) -> El {
                         _ => return false,
                     };
                     s.curve[i] = next;
-                    s.curve_dirty = true;
+                    s.touch_curve();
                     true
                 })
                 .size(16., 16.)
@@ -591,7 +591,7 @@ pub fn curve_graph(s: &Panel, w: f32, h: f32) -> El {
                             // Read the neighbours' current values, not a stale copy.
                             let cur = s.curve;
                             s.curve[i] = clamp_curve_point(&cur, i, nt, nd);
-                            s.curve_dirty = true;
+                            s.touch_curve();
                             tx.instant();
                         }
                         Phase::Up => {
@@ -602,6 +602,7 @@ pub fn curve_graph(s: &Panel, w: f32, h: f32) -> El {
                                 let start_d = d.data - start_t * 256.;
                                 let cur = s.curve;
                                 s.curve[i] = clamp_curve_point(&cur, i, start_t, start_d);
+                                s.touch_curve();
                             }
                         }
                     },

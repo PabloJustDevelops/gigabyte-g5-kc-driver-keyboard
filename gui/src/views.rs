@@ -84,13 +84,23 @@ fn stale_banner(fan: &crate::backend::fan::RawFanStatus) -> El {
         )))
 }
 
-/// Daemon/watchdog liveness line, shared by Home and Fans: whether the
-/// daemon is running, how old the snapshot is, and whether the watchdog
-/// that drives curves is alive.
+/// Daemon/watchdog liveness line, shared by Home and Fans.
+///
+/// The daemon state is *derived at paint time*, never read from the
+/// published JSON `daemon` bool (that field records who published the
+/// snapshot, not whether it is still alive): a fresh snapshot means
+/// the publisher was alive seconds ago, an aged one reads
+/// stopped/stale even when the JSON says running. The watchdog state
+/// is the live `systemctl is-active` result from the last poll.
 fn fan_liveness(s: &Panel, fan: &crate::backend::fan::RawFanStatus) -> El {
+    let daemon = if crate::panel::snapshot_is_stale(fan) {
+        "stopped (stale snapshot)"
+    } else {
+        "running"
+    };
     row().key("fan-liveness").child(widgets::meta(format!(
         "daemon: {} · snapshot {:.0}s old · watchdog: {}",
-        if fan.daemon { "running" } else { "stopped" },
+        daemon,
         fan.age_s,
         match s.watchdog {
             Some(true) => "running".to_string(),
@@ -160,7 +170,7 @@ pub fn home(s: &Panel, _cx: &mut Cx<Panel>, bp: crate::layout::Breakpoint) -> El
             // Same stale labelling as Fans: Home telemetry is a snapshot
             // too, and must not present a fossil as live.
             let mut rows: Vec<El> = Vec::new();
-            if fan.stale {
+            if crate::panel::snapshot_is_stale(fan) {
                 rows.push(stale_banner(fan));
             }
             if let Some(e) = &s.fan_error {
@@ -607,7 +617,7 @@ pub fn fans(s: &Panel, cx: &mut Cx<Panel>) -> El {
     );
 
     let mut gauges: Vec<El> = Vec::new();
-    if fan.stale {
+    if crate::panel::snapshot_is_stale(fan) {
         gauges.push(stale_banner(fan));
     }
     if let Some(e) = &s.fan_error {
@@ -705,7 +715,7 @@ pub fn fans(s: &Panel, cx: &mut Cx<Panel>) -> El {
                             for (i, p) in points.iter().take(5).enumerate() {
                                 s.curve[i] = [p[0].min(110), p[1].min(100)];
                             }
-                            s.curve_dirty = true;
+                            s.touch_curve();
                             s.err = None;
                         }
                     })

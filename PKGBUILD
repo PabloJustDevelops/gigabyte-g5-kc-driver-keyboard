@@ -24,6 +24,11 @@ source=(
         # cannot collide when linking, and a source package extracted
         # elsewhere carries the same flat files. prepare() restores
         # each file to its real path from the staged flat copy.
+        # Publish with `makepkg --allsource`, NOT `--source`: --source
+        # skips renamed ("name::path") entries, so the extracted
+        # package would miss every g5src-* file and fail validation.
+        # --allsource includes them and rebuilds cleanly from scratch
+        # (verifysource + prepare verified on an extracted copy).
         "Cargo.toml"
         "Cargo.lock"
         "g5src-crates-core-Cargo.toml::crates/core/Cargo.toml"

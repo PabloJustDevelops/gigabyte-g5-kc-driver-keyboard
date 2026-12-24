@@ -74,11 +74,17 @@ fn runtime_sized(view: View, size: (f32, f32)) -> Runtime<Panel> {
 }
 
 fn runtime_sized_with_fan(view: View, size: (f32, f32), stale: bool) -> Runtime<Panel> {
-    let mut s = Panel::init();
+    runtime_sized_fan(view, size, fixture_fan(stale))
+}
+
+fn runtime_sized_fan(view: View, size: (f32, f32), fan: RawFanStatus) -> Runtime<Panel> {
+    // `init_offline` spawns nothing: no CLI in these tests at all, so a
+    // slow `g5fan` stub on the host cannot stall the suite.
+    let mut s = Panel::init_offline();
     s.view = view;
     // Hermetic fan state: fixture reading, curve seeded from it, no
     // machine-dependent history or error left over from `init`.
-    let fan = fixture_fan(stale);
+    let stale = panel::snapshot_is_stale(&fan);
     s.curve = [
         fan.custom_curve[0],
         fan.custom_curve[1],
@@ -255,6 +261,25 @@ fn stale_home_reading_is_labelled_with_liveness() {
         "fresh Home has no banner"
     );
     assert!(rt.find("fan-liveness").is_some());
+}
+
+#[test]
+fn aged_snapshot_is_stale_even_when_the_json_claims_running() {
+    // Liveness is derived from the snapshot age at paint time: a fossil
+    // whose published booleans say daemon=true, stale=false still gets
+    // the stale banner on Home and Fans.
+    let mut fossil = fixture_fan(false);
+    fossil.daemon = true;
+    fossil.stale = false;
+    fossil.age_s = 300.;
+    for view in [View::Home, View::Fans] {
+        let rt = runtime_sized_fan(view, (1040., 1400.), fossil.clone());
+        assert!(
+            rt.find("stale-banner").is_some(),
+            "{view:?} labels an aged snapshot stale regardless of the JSON booleans"
+        );
+        assert!(rt.find("fan-liveness").is_some());
+    }
 }
 
 #[test]
