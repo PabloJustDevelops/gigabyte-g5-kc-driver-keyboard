@@ -71,12 +71,16 @@ source=(
         "g5src-gui-g5kbd-gui.desktop::gui/g5kbd-gui.desktop"
         "g5src-gui-icons-128x128.png::gui/icons/128x128.png"
         "g5src-gui-icons-32x32.png::gui/icons/32x32.png"
+        "g5src-gui-icons-256x256.png::gui/icons/256x256.png"
+        "g5src-gui-icons-g5kbd.svg::gui/icons/g5kbd.svg"
         "README.md"
         "g5src-docs-WINDOWS-RESEARCH.md::docs/WINDOWS-RESEARCH.md"
         "g5src-docs-FAN-RESEARCH.md::docs/FAN-RESEARCH.md"
         "g5src-docs-ROADMAP.md::docs/ROADMAP.md"
         "g5src-docs-VISUAL-REWORK.md::docs/VISUAL-REWORK.md")
 sha256sums=(
+            'SKIP'
+            'SKIP'
             'SKIP'
             'SKIP'
             'SKIP'
@@ -186,6 +190,8 @@ prepare() {
   cp "$srcdir/g5src-gui-g5kbd-gui.desktop" "$srcdir/gui/g5kbd-gui.desktop"
   cp "$srcdir/g5src-gui-icons-128x128.png" "$srcdir/gui/icons/128x128.png"
   cp "$srcdir/g5src-gui-icons-32x32.png" "$srcdir/gui/icons/32x32.png"
+  cp "$srcdir/g5src-gui-icons-256x256.png" "$srcdir/gui/icons/256x256.png"
+  cp "$srcdir/g5src-gui-icons-g5kbd.svg" "$srcdir/gui/icons/g5kbd.svg"
   cp "$srcdir/g5src-docs-WINDOWS-RESEARCH.md" "$srcdir/docs/WINDOWS-RESEARCH.md"
   cp "$srcdir/g5src-docs-FAN-RESEARCH.md" "$srcdir/docs/FAN-RESEARCH.md"
   cp "$srcdir/g5src-docs-ROADMAP.md" "$srcdir/docs/ROADMAP.md"
