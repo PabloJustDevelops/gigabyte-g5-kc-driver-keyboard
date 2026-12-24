@@ -399,11 +399,16 @@ pub fn keyboard_preview(red: u8, green: u8, blue: u8, brightness: f32, enabled: 
 const GRAPH_PAD: f32 = 10.;
 
 fn graph_x(temp: f32, w: f32) -> f32 {
-    GRAPH_PAD + (temp.clamp(20., 110.) - 20.) / 90. * (w - 2. * GRAPH_PAD)
+    // Clamped to the drawn area at any size: a point box must never land
+    // outside the graph (seen at 3840px wide, where the graph was sized
+    // from the window instead of its capped column).
+    (GRAPH_PAD + (temp.clamp(20., 110.) - 20.) / 90. * (w - 2. * GRAPH_PAD).max(0.))
+        .clamp(0., w.max(0.))
 }
 
 fn graph_y(duty: f32, h: f32) -> f32 {
-    GRAPH_PAD + (1. - duty.clamp(0., 100.) / 100.) * (h - 2. * GRAPH_PAD)
+    (GRAPH_PAD + (1. - duty.clamp(0., 100.) / 100.) * (h - 2. * GRAPH_PAD).max(0.))
+        .clamp(0., h.max(0.))
 }
 
 /// The curve as a graph of five draggable points, with the live CPU/GPU
@@ -425,9 +430,9 @@ pub fn curve_graph(s: &Panel, w: f32, h: f32) -> El {
     let axis = rune::TextStyle::new(10.5, 600.);
     for (caption, ax, ay) in [
         ("100%", 2., 2.),
-        ("0%", 2., h - 30.),
-        ("20°", 2., h - 15.),
-        ("110°", w - 36., h - 15.),
+        ("0%", 2., (h - 30.).max(0.)),
+        ("20°", 2., (h - 15.).max(0.)),
+        ("110°", (w - 36.).max(0.), (h - 15.).max(0.)),
     ] {
         g = g.child(
             el().key(format!("axis-{caption}"))
@@ -509,7 +514,7 @@ pub fn curve_graph(s: &Panel, w: f32, h: f32) -> El {
                     .fill(color)
                     .a11y_hidden(),
             );
-            let lx = (x + 4.).min(w - 64.);
+            let lx = (x + 4.).clamp(0., (w - 64.).max(0.));
             g = g.child(
                 el().key(format!("live-t{i}-label"))
                     .absolute(lx, 18.)
@@ -561,7 +566,12 @@ pub fn curve_graph(s: &Panel, w: f32, h: f32) -> El {
                     true
                 })
                 .size(16., 16.)
-                .absolute(px - 8., py - 8.)
+                // Keep the whole 16pt knob inside the drawn graph at any
+                // size, even for a point hard against an edge.
+                .absolute(
+                    (px - 8.).clamp(0., (w - 16.).max(0.)),
+                    (py - 8.).clamp(0., (h - 16.).max(0.)),
+                )
                 .radius(8.)
                 .fill(theme::white())
                 .border(3., theme::accent())
@@ -681,8 +691,28 @@ fn _cx_used(cx: &Cx<Panel>) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::legend_ink;
+    use super::{graph_x, graph_y, legend_ink};
     use crate::theme;
+
+    #[test]
+    fn graph_coordinates_stay_inside_the_drawn_area() {
+        // Extreme values at any graph size map inside [0, w] / [0, h], so a
+        // point box can never land outside the graph (3840px regression).
+        for w in [300., 600., 1850.] {
+            for temp in [-50., 20., 65., 110., 999.] {
+                let x = graph_x(temp, w);
+                assert!((0. ..=w).contains(&x), "graph_x({temp}, {w}) = {x}");
+            }
+        }
+        for h in [150., 240.] {
+            for duty in [-10., 0., 55., 100., 250.] {
+                let y = graph_y(duty, h);
+                assert!((0. ..=h).contains(&y), "graph_y({duty}, {h}) = {y}");
+            }
+        }
+        assert_eq!(graph_x(110., 500.), 490.);
+        assert_eq!(graph_x(20., 500.), 10.);
+    }
 
     #[test]
     fn white_at_full_brightness_gets_dark_legends() {

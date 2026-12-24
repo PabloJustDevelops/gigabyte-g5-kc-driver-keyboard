@@ -52,26 +52,53 @@ fn fixture_fan(stale: bool) -> RawFanStatus {
     }
 }
 
-/// Fans runtime with the fixture injected when the machine has no daemon
-/// reading of its own.
+/// Fans runtime with the fixture in place *before* the first frame.
+///
+/// Injecting after a first frame does not work: `Runtime::frame` does not
+/// rerun the view without a dirty flag, so on a machine without the daemon
+/// (CI, or `PATH` without the CLIs) the graph never appears and `point2`
+/// is missing. The fixture must be part of the initial state, and it
+/// overwrites whatever `Panel::init` read from this machine, so the tests
+/// are hermetic either way.
 fn fans_runtime(size: (f32, f32)) -> Runtime<Panel> {
-    let mut rt = runtime_sized(View::Fans, size);
-    if rt.state.fan.is_none() {
-        rt.state.fan = Some(fixture_fan(false));
-        rt.frame(1.0 / 60.0);
-    }
-    rt
+    runtime_sized_with_fan(View::Fans, size, false)
 }
 
 /// One headless panel, already framed once. `size` defaults to the shipped
 /// window; pass a taller one when the test drives something below the fold
 /// (the content scrolls in the app, the headless driver does not scroll for
-/// you).
+/// you). The fan fixture is installed before the first frame, so nothing
+/// here depends on a daemon, the CLIs in `PATH`, or the cached snapshot.
 fn runtime_sized(view: View, size: (f32, f32)) -> Runtime<Panel> {
+    runtime_sized_with_fan(view, size, false)
+}
+
+fn runtime_sized_with_fan(view: View, size: (f32, f32), stale: bool) -> Runtime<Panel> {
     let mut s = Panel::init();
     s.view = view;
+    // Hermetic fan state: fixture reading, curve seeded from it, no
+    // machine-dependent history or error left over from `init`.
+    let fan = fixture_fan(stale);
+    s.curve = [
+        fan.custom_curve[0],
+        fan.custom_curve[1],
+        fan.custom_curve[2],
+        fan.custom_curve[3],
+        fan.custom_curve[4],
+    ];
+    s.duty = fan.manual_duty.unwrap_or(50) as f32;
+    s.history = History::new();
+    if !stale {
+        s.history.record(&fan);
+    }
+    s.fan = Some(fan);
+    s.fan_error = None;
+    s.watchdog = Some(true);
+    s.curve_dirty = false;
+    s.err = None;
     // `Panel::poll` is wired by the app shell, not by `Runtime::new`, so no
-    // background CLI spawns here — only the two cheap reads in `init`.
+    // background CLI spawns here — only the two cheap reads in `init`,
+    // whose fan result is overwritten above.
     let mut rt = Runtime::new(s, panel::view, size, Env::new(true, 2.0));
     rt.frame(0.0);
     rt
@@ -121,15 +148,11 @@ fn home_lighting_profiles_fans_render_their_cards() {
     assert!(rt.find("card-Profiles").is_some());
 
     let rt = runtime(View::Fans);
-    // Without the daemon there is no reading, and the view says so instead
-    // of drawing gauges from stale numbers.
-    if rt.state.fan.is_some() {
-        assert!(rt.find("card-Mode").is_some());
-        assert!(rt.find("card-Curve").is_some());
-        assert!(rt.find("graph").is_some());
-    } else {
-        assert!(rt.find("card-Fans").is_some());
-    }
+    // The fixture is always injected (see `runtime_sized`), so the Fans
+    // view is fully populated on any machine, CI included.
+    assert!(rt.find("card-Mode").is_some());
+    assert!(rt.find("card-Curve").is_some());
+    assert!(rt.find("graph").is_some());
 }
 
 #[test]
@@ -217,12 +240,27 @@ fn arrow_keys_edit_the_focused_curve_point() {
 }
 
 #[test]
+fn stale_home_reading_is_labelled_with_liveness() {
+    // Home shows the same snapshot as Fans: a stale one must carry the
+    // same banner there, plus the daemon/watchdog liveness line.
+    let rt = runtime_sized_with_fan(View::Home, (1040., 1400.), true);
+    assert!(
+        rt.find("stale-banner").is_some(),
+        "Home labels a stale snapshot instead of presenting it as live"
+    );
+    assert!(rt.find("fan-liveness").is_some(), "Home shows liveness");
+    let rt = runtime_sized_with_fan(View::Home, (1040., 1400.), false);
+    assert!(
+        rt.find("stale-banner").is_none(),
+        "fresh Home has no banner"
+    );
+    assert!(rt.find("fan-liveness").is_some());
+}
+
+#[test]
 fn stale_readings_are_labelled_not_presented_as_live() {
-    let mut rt = runtime_sized(View::Fans, (1040., 1400.));
-    rt.state.fan = Some(fixture_fan(true));
-    rt.state.history = History::new();
-    // A pointer tap is what makes the headless runtime rerun the view.
-    tap(&mut rt, "Fans");
+    // Fixture injected before the first frame: no tap needed, no daemon.
+    let rt = runtime_sized_with_fan(View::Fans, (1040., 1400.), true);
     assert!(
         rt.find("stale-banner").is_some(),
         "a stale snapshot shows the stale banner instead of live gauges"

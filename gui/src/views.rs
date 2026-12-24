@@ -64,6 +64,42 @@ fn action_row(label_text: &str, actions: Vec<El>) -> El {
     r
 }
 
+/// The stale-snapshot banner, shared by Home and Fans so a fossil reading
+/// is labelled the same way on both views instead of looking live.
+fn stale_banner(fan: &crate::backend::fan::RawFanStatus) -> El {
+    row()
+        .key("stale-banner")
+        .gap(8.)
+        .center_y()
+        .child(
+            el().key("stale-dot")
+                .size(8., 8.)
+                .radius(4.)
+                .fill(theme::warn())
+                .a11y_hidden(),
+        )
+        .child(widgets::body(format!(
+            "stale reading — the daemon last wrote this {:.0}s ago; values below are not live",
+            fan.age_s
+        )))
+}
+
+/// Daemon/watchdog liveness line, shared by Home and Fans: whether the
+/// daemon is running, how old the snapshot is, and whether the watchdog
+/// that drives curves is alive.
+fn fan_liveness(s: &Panel, fan: &crate::backend::fan::RawFanStatus) -> El {
+    row().key("fan-liveness").child(widgets::meta(format!(
+        "daemon: {} · snapshot {:.0}s old · watchdog: {}",
+        if fan.daemon { "running" } else { "stopped" },
+        fan.age_s,
+        match s.watchdog {
+            Some(true) => "running".to_string(),
+            Some(false) => "not running — curves are not driven".to_string(),
+            None => "unknown".to_string(),
+        }
+    )))
+}
+
 // ---------------------------------------------------------------------------
 // Home — keyboard state at a glance
 // ---------------------------------------------------------------------------
@@ -121,20 +157,28 @@ pub fn home(s: &Panel, _cx: &mut Cx<Panel>, bp: crate::layout::Breakpoint) -> El
 
     let fan_card = match &s.fan {
         Some(fan) => {
-            let mut rows: Vec<El> = fan
-                .fans
-                .iter()
-                .map(|f| {
-                    widgets::bar(
-                        &f.label,
-                        f.duty_pct
-                            .map(|d| format!("{d}%"))
-                            .unwrap_or_else(|| "—".into()),
-                        f.duty_pct.unwrap_or(0) as f32 / 100.,
-                        theme::accent(),
-                    )
-                })
-                .collect();
+            // Same stale labelling as Fans: Home telemetry is a snapshot
+            // too, and must not present a fossil as live.
+            let mut rows: Vec<El> = Vec::new();
+            if fan.stale {
+                rows.push(stale_banner(fan));
+            }
+            if let Some(e) = &s.fan_error {
+                rows.push(widgets::meta(format!(
+                    "refresh failed: {e} — showing the last reading"
+                )));
+            }
+            rows.extend(fan.fans.iter().map(|f| {
+                widgets::bar(
+                    &f.label,
+                    f.duty_pct
+                        .map(|d| format!("{d}%"))
+                        .unwrap_or_else(|| "—".into()),
+                    f.duty_pct.unwrap_or(0) as f32 / 100.,
+                    theme::accent(),
+                )
+            }));
+            rows.push(fan_liveness(s, fan));
             rows.push(widgets::meta(format!(
                 "CPU {} °C · GPU {} °C",
                 fan.cpu_temp_c
@@ -564,28 +608,14 @@ pub fn fans(s: &Panel, cx: &mut Cx<Panel>) -> El {
 
     let mut gauges: Vec<El> = Vec::new();
     if fan.stale {
-        gauges.push(
-            row()
-                .key("stale-banner")
-                .gap(8.)
-                .center_y()
-                .child(el().key("stale-dot").size(8., 8.).radius(4.).fill(theme::warn()).a11y_hidden())
-                .child(widgets::body(format!(
-                    "stale reading — the daemon last wrote this {:.0}s ago; gauges below are not live",
-                    fan.age_s
-                ))),
-        );
+        gauges.push(stale_banner(fan));
     }
     if let Some(e) = &s.fan_error {
         gauges.push(widgets::meta(format!(
             "refresh failed: {e} — showing the last reading"
         )));
     }
-    gauges.push(widgets::meta(format!(
-        "daemon: {} · snapshot {:.0}s old",
-        if fan.daemon { "running" } else { "stopped" },
-        fan.age_s
-    )));
+    gauges.push(fan_liveness(s, fan));
     for (i, f) in fan.fans.iter().enumerate() {
         gauges.push(widgets::fan_gauge(
             &f.label,
@@ -612,14 +642,6 @@ pub fn fans(s: &Panel, cx: &mut Cx<Panel>) -> El {
         }
     }
     gauges.push(widgets::temp_gauges(fan));
-    gauges.push(widgets::meta(format!(
-        "watchdog: {}",
-        match s.watchdog {
-            Some(true) => "running",
-            Some(false) => "not running — curves are not driven",
-            None => "unknown",
-        }
-    )));
     gauges.push(bar(
         "daemon duty",
         fan.fans
@@ -638,14 +660,21 @@ pub fn fans(s: &Panel, cx: &mut Cx<Panel>) -> El {
     // full content width instead of 460 of ~984px.
     let (win_w, win_h) = cx.window_size();
     let bp = crate::layout::Breakpoint::of(win_w);
-    let content_w = (win_w - 2. * bp.gutter() - 24.).max(320.);
+    // The content column is capped on wide windows (`content_max_w` in
+    // panel::view), so the usable width is the cap, not the window: at
+    // 3840px the uncapped width sized the graph at ~1850pt inside a
+    // ~600pt lane and point 5 landed at x≈2003, outside the drawn area.
+    let outer_w = bp.content_max_w().map_or(win_w, |cap| cap.min(win_w));
+    let content_w = (outer_w - 2. * bp.gutter() - 24.).max(320.);
     // Side by side only when both cards genuinely fit: at 720px wide the
     // two half cards (and the curve inside) overflowed the window edge.
     let parallel = win_h < 950. && win_w >= 1000.;
+    // The graph must fit its card's inner width (card padding 12pt a side)
+    // in both layouts, at any window size.
     let (graph_w, graph_h) = if parallel {
         (((content_w - 12.) / 2. - 24.).max(300.), 150.)
     } else {
-        (content_w.min(980.), 240.)
+        ((content_w - 24.).max(300.), 240.)
     };
     let readout =
         row()

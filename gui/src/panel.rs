@@ -231,7 +231,11 @@ pub struct Panel {
     pub handle: Option<AppHandle<Panel>>,
     fan_poll_inflight: bool,
     fan_poll_seq: u64,
-    action_seq: u64,
+    /// Per-domain mutation gates (see `DomainGate`): keyboard actions
+    /// serialise against keyboard actions, fan writes against fan
+    /// writes, and neither domain's sequence can suppress the other.
+    kbd_gate: DomainGate,
+    fan_gate: DomainGate,
 }
 
 /// Clamp a proposed curve point so the result still passes `curve_problem`.
@@ -264,6 +268,46 @@ fn fan_read_cached() -> Result<RawFanStatus, String> {
 type DoneSlot = std::sync::Arc<
     std::sync::Mutex<Option<Box<dyn Fn(&mut Panel, Result<String, String>) + Send>>>,
 >;
+
+/// Serialises CLI mutations within one domain (keyboard or fans).
+///
+/// Task threads race: without a gate, two `manual` writes submitted in
+/// order (16, then 84) can execute in the opposite order — the stub
+/// pkexec at 120 ms recorded exactly that — leaving the hardware at the
+/// *older* value while the UI shows the newer setpoint. The gate gives
+/// last-wins semantics that are also true on the hardware:
+///
+/// * `exec_lock` is held across the whole CLI execution, so executions
+///   within a domain never overlap and a newer write cannot finish
+///   before an older one that already started.
+/// * A task that has not started executing yet re-checks `latest`
+///   after taking the lock: if a newer submission superseded it while
+///   it waited, it is skipped entirely instead of writing stale state.
+/// * Results are applied through the handle only while still latest.
+#[derive(Clone)]
+struct DomainGate {
+    exec_lock: std::sync::Arc<std::sync::Mutex<()>>,
+    latest: std::sync::Arc<std::sync::Mutex<u64>>,
+}
+
+impl DomainGate {
+    fn new() -> Self {
+        Self {
+            exec_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+            latest: std::sync::Arc::new(std::sync::Mutex::new(0)),
+        }
+    }
+
+    fn submit(&self) -> u64 {
+        let mut latest = self.latest.lock().unwrap_or_else(|e| e.into_inner());
+        *latest = latest.wrapping_add(1);
+        *latest
+    }
+
+    fn is_latest(&self, seq: u64) -> bool {
+        *self.latest.lock().unwrap_or_else(|e| e.into_inner()) == seq
+    }
+}
 
 impl Panel {
     /// Initial state. Both reads are plain file/process access, done once
@@ -309,7 +353,10 @@ impl Panel {
             green: kbd.green as f32,
             blue: kbd.blue as f32,
             effect_speed: 5.,
-            effect_mode: kbd.effect_running.then_some("breathe"),
+            // The real mode of the running effect, from its process
+            // cmdline — never a guessed "breathe" (see
+            // `backend::kbd::running_effect_mode`).
+            effect_mode: kbd::running_effect_mode(),
             kbd,
             hex_edit: TextEdit::new(""),
             profile_name: TextEdit::new(""),
@@ -328,7 +375,8 @@ impl Panel {
             handle: None,
             fan_poll_inflight: false,
             fan_poll_seq: 0,
-            action_seq: 0,
+            kbd_gate: DomainGate::new(),
+            fan_gate: DomainGate::new(),
         }
     }
 
@@ -344,6 +392,16 @@ impl Panel {
             s.last_kbd_poll = t;
             s.kbd = kbd::current_state();
             changed = true;
+            // Keep effect_mode in step with the process that is actually
+            // running (started from the CLI, or stopped elsewhere): adopt
+            // a detected mode, drop the mode when nothing is running.
+            // An alive PID with an unreadable mode leaves the current
+            // value alone rather than guessing.
+            if let Some(mode) = kbd::running_effect_mode() {
+                s.effect_mode = Some(mode);
+            } else if !s.kbd.effect_running {
+                s.effect_mode = None;
+            }
         }
         if t - s.last_fan_poll >= 3.0 {
             s.last_fan_poll = t;
@@ -437,16 +495,43 @@ impl Panel {
         }
     }
 
+    /// Execute CLI steps in order, stopping at the first failure. Used
+    /// for multi-step operations ("Save and use" = `curve set` then
+    /// `custom`) that must run as one unit.
+    fn exec_steps(steps: &[Vec<String>], fan: bool) -> Result<String, String> {
+        let mut last = Ok(String::new());
+        for step in steps {
+            last = Ok(Self::exec_cli(step, fan)?);
+        }
+        last
+    }
+
     fn run_action(
         &mut self,
         args: Vec<String>,
         fan: bool,
         done: impl Fn(&mut Panel, Result<String, String>) + Send + 'static,
     ) {
-        self.action_seq = self.action_seq.wrapping_add(1);
-        let seq = self.action_seq;
+        self.run_action_steps(vec![args], fan, done);
+    }
+
+    /// Run CLI steps off the UI thread, serialised within their domain
+    /// (see `DomainGate`). Without a handle — headless tests — the steps
+    /// run inline in submission order, which is already serial.
+    fn run_action_steps(
+        &mut self,
+        steps: Vec<Vec<String>>,
+        fan: bool,
+        done: impl Fn(&mut Panel, Result<String, String>) + Send + 'static,
+    ) {
+        let gate = if fan {
+            self.fan_gate.clone()
+        } else {
+            self.kbd_gate.clone()
+        };
+        let seq = gate.submit();
         let Some(handle) = self.handle.clone() else {
-            let result = Self::exec_cli(&args, fan);
+            let result = Self::exec_steps(&steps, fan);
             done(self, result);
             return;
         };
@@ -454,21 +539,39 @@ impl Panel {
         // back out if spawning fails), so it travels in a shared slot.
         let done_slot: DoneSlot = std::sync::Arc::new(std::sync::Mutex::new(Some(Box::new(done))));
         let task_done = done_slot.clone();
-        let task_args = args.clone();
+        let task_gate = gate.clone();
+        let task_steps = steps.clone();
         let spawned = rune::task::spawn("cli action", move || {
-            let result = Self::exec_cli(&task_args, fan);
-            handle.update_if(move |s: &mut Panel, _tx: &mut Tx| {
-                if s.action_seq != seq {
-                    return false;
+            // Hold the domain lock across the whole execution so writes
+            // in this domain never overlap or reorder on the hardware.
+            // A task superseded while waiting for the lock has not
+            // written anything yet: skip it (last-wins), and drop its
+            // completion with it.
+            let result = {
+                let _exec = task_gate
+                    .exec_lock
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if task_gate.is_latest(seq) {
+                    Some(Self::exec_steps(&task_steps, fan))
+                } else {
+                    None
                 }
-                if let Some(d) = task_done.lock().ok().and_then(|mut slot| slot.take()) {
-                    d(s, result);
-                }
-                true
-            });
+            };
+            if let Some(result) = result {
+                handle.update_if(move |s: &mut Panel, _tx: &mut Tx| {
+                    if !task_gate.is_latest(seq) {
+                        return false;
+                    }
+                    if let Some(d) = task_done.lock().ok().and_then(|mut slot| slot.take()) {
+                        d(s, result);
+                    }
+                    true
+                });
+            }
         });
         if spawned.is_err() {
-            let result = Self::exec_cli(&args, fan);
+            let result = Self::exec_steps(&steps, fan);
             if let Some(d) = done_slot.lock().ok().and_then(|mut slot| slot.take()) {
                 d(self, result);
             }
@@ -680,16 +783,24 @@ impl Panel {
             self.err = Some(problem);
             return;
         }
-        let mut args = vec!["curve".to_string(), "set".to_string()];
-        args.extend(points.iter().map(|p| format!("{}:{}", p[0], p[1])));
-        self.run_action(args, true, |s, result| match result {
-            Ok(_) => {
-                s.err = None;
-                s.curve_dirty = false;
-                s.fan_action(&["custom"]);
-            }
-            Err(e) => s.err = Some(e),
-        });
+        let mut set_args = vec!["curve".to_string(), "set".to_string()];
+        set_args.extend(points.iter().map(|p| format!("{}:{}", p[0], p[1])));
+        // One operation, one domain sequence: `curve set` then `custom`
+        // run back to back under the fan gate. Chaining a second action
+        // from the completion (the old shape) let a newer global
+        // sequence suppress the `custom` step entirely.
+        self.run_action_steps(
+            vec![set_args, vec!["custom".to_string()]],
+            true,
+            |s, result| match result {
+                Ok(_) => {
+                    s.err = None;
+                    s.curve_dirty = false;
+                    s.spawn_fan_refresh();
+                }
+                Err(e) => s.err = Some(e),
+            },
+        );
     }
 
     pub fn current_fan_mode(&self) -> Option<FanMode> {
@@ -942,6 +1053,25 @@ mod tests {
         assert_eq!(history.rpm(0), vec![1200., 4800.]);
         assert_eq!(history.temp(0), vec![45., 61.]);
         assert_eq!(history.temp(1), vec![40., 40.]);
+    }
+
+    #[test]
+    fn a_superseded_submission_is_skipped_before_it_executes() {
+        // The gate behind the pkexec-at-120ms reversal: two writes
+        // submitted back to back (16, then 84). If the first task only
+        // gets the lock after the second was submitted, it must see it
+        // is no longer latest and never write.
+        let gate = DomainGate::new();
+        let first = gate.submit();
+        let second = gate.submit();
+        assert!(!gate.is_latest(first));
+        assert!(gate.is_latest(second));
+        // Domains are independent: submitting in one never supersedes
+        // the other (the old global sequence could suppress `custom`).
+        let other = DomainGate::new();
+        let other_seq = other.submit();
+        assert!(other.is_latest(other_seq));
+        assert!(gate.is_latest(second));
     }
 
     #[test]
