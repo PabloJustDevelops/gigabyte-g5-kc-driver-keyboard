@@ -326,11 +326,13 @@ struct GateState {
 /// when a later manual write superseded it while it waited; the stub
 /// pkexec reproduced exactly that).
 ///
-/// The only coalescing is of *equivalent* jobs (identical steps):
-/// when the pump claims the front job and an identical job is already
-/// queued behind it, the front one is redundant — the later copy will
-/// run at its own FIFO position with the same effect — so it is
-/// dropped. Different arguments are different jobs and always run.
+/// No job is ever coalesced away, not even an exact repeat of an
+/// earlier one: a distinct job queued in between may change the state
+/// the repeat acts on (Apply -> Delete -> Apply of one profile must
+/// apply twice; dropping the first apply made the second fail with
+/// "profile not found"). The cost is one redundant CLI call for a
+/// genuinely repeated action, which is harmless. Every submitted job
+/// runs, in arrival order.
 #[derive(Clone)]
 struct DomainGate {
     inner: std::sync::Arc<std::sync::Mutex<GateState>>,
@@ -359,14 +361,11 @@ impl DomainGate {
         }
     }
 
-    /// Claim the next job to execute, coalescing earlier duplicates of
-    /// a job that is also queued later (see `pop_front_coalescing`).
-    /// Marks the gate idle when the queue runs dry.
+    /// Claim the next job to execute: strict FIFO, nothing dropped
+    /// (see `DomainGate`). Marks the gate idle when the queue runs dry.
     fn claim_next(&self) -> Option<QueuedJob> {
         let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let job = pop_front_coalescing(&mut state.queue, |a: &QueuedJob, b: &QueuedJob| {
-            a.steps == b.steps
-        });
+        let job = pop_front(&mut state.queue);
         if job.is_none() {
             state.pumping = false;
         }
@@ -374,22 +373,11 @@ impl DomainGate {
     }
 }
 
-/// Pop the front item, first dropping any front items that have an
-/// equivalent (`same`) item queued behind them: the later copy runs at
-/// its arrival position instead, so coalescing never reorders distinct
-/// work around the duplicate.
-fn pop_front_coalescing<T>(
-    queue: &mut std::collections::VecDeque<T>,
-    same: impl Fn(&T, &T) -> bool,
-) -> Option<T> {
-    loop {
-        let front = queue.front()?;
-        let duplicated = queue.iter().skip(1).any(|later| same(front, later));
-        let item = queue.pop_front();
-        if !duplicated {
-            return item;
-        }
-    }
+/// Pop the front item: pure FIFO. An earlier job is never dropped in
+/// favour of an identical later one, because the jobs queued between
+/// them run first and may change what the earlier job would have done.
+fn pop_front<T>(queue: &mut std::collections::VecDeque<T>) -> Option<T> {
+    queue.pop_front()
 }
 
 impl Panel {
@@ -1166,23 +1154,35 @@ mod tests {
     }
 
     #[test]
-    fn fifo_claim_keeps_distinct_actions_and_coalesces_only_equivalents() {
+    fn fifo_claim_runs_every_job_in_arrival_order() {
         // Distinct actions always run, in arrival order — the old
         // last-wins gate silently dropped a queued curve save when a
         // later manual write superseded it (stub pkexec repro).
         let steps = |v: &str| -> Vec<Vec<String>> { vec![vec![v.to_string()]] };
         type Queue = std::collections::VecDeque<Vec<Vec<String>>>;
-        let take = |q: &mut Queue| {
-            pop_front_coalescing(q, |a: &Vec<Vec<String>>, b: &Vec<Vec<String>>| a == b)
-        };
+        let take = |q: &mut Queue| pop_front(q);
         let mut q: Queue = [steps("manual 13"), steps("manual 87")].into();
         assert_eq!(take(&mut q), Some(steps("manual 13")));
         assert_eq!(take(&mut q), Some(steps("manual 87")));
         assert_eq!(take(&mut q), None);
-        // An earlier duplicate of a later equivalent is coalesced away;
-        // the later copy runs at its own FIFO position instead, so
-        // [13, 87, 13] executes as [87, 13].
+        // Every job runs, even a repeat of an earlier one: an identical
+        // job queued behind a distinct one is not a duplicate to drop,
+        // because the distinct job in between may change the state it
+        // acts on (Temis' repro: Apply -> Delete -> Apply of one
+        // profile must apply twice, not drop the first apply and then
+        // fail the second with "profile not found").
+        let mut q: Queue = [
+            steps("profile apply A"),
+            steps("profile delete A"),
+            steps("profile apply A"),
+        ]
+        .into();
+        assert_eq!(take(&mut q), Some(steps("profile apply A")));
+        assert_eq!(take(&mut q), Some(steps("profile delete A")));
+        assert_eq!(take(&mut q), Some(steps("profile apply A")));
+        assert_eq!(take(&mut q), None);
         let mut q: Queue = [steps("manual 13"), steps("manual 87"), steps("manual 13")].into();
+        assert_eq!(take(&mut q), Some(steps("manual 13")));
         assert_eq!(take(&mut q), Some(steps("manual 87")));
         assert_eq!(take(&mut q), Some(steps("manual 13")));
         assert_eq!(take(&mut q), None);
