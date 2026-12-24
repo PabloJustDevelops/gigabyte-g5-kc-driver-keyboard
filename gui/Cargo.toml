@@ -22,10 +22,17 @@ path = "src/main.rs"
 g5core = { path = "../crates/core" }
 # Rune is pre-release and not on crates.io (the `rune` crate there is an
 # unrelated scripting language), so it is pinned to a rev of its `dev` branch,
-# which is fast-forward-only and never rewritten.
-rune = { git = "https://github.com/anomalyco/rune", rev = "d03349e25189ce1edc8c26ada6bf6d4aac72c826" }
-rune-kit = { git = "https://github.com/anomalyco/rune", rev = "d03349e25189ce1edc8c26ada6bf6d4aac72c826" }
-rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "d03349e25189ce1edc8c26ada6bf6d4aac72c826" }
+# which is fast-forward-only and never rewritten. Upstream has no tags or
+# releases as of 2026-12-24, so "latest" is the dev HEAD at that date:
+# fe9b5cfd5409a32d66958d3ecad4645197ae2c75 (2026-12-23T23:24:07Z, #11932),
+# verified via `gh api repos/anomalyco/rune/commits/dev` and `git ls-remote`.
+# `tooling` so a release binary parses `--snap`/`--tree` from the command line
+# (upstream: without it a release app ignores every Rune flag and just opens
+# its window; debug builds get it from `devtools`). The panel's snapshot
+# evidence depends on it.
+rune = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75", features = ["tooling"] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75" }
+rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 libc = "0.2"

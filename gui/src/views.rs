@@ -6,7 +6,7 @@
 
 use rune::tok::{self, type_};
 use rune::{Cx, El, col, el, row, text};
-use rune_kit::{Button, ButtonVariant, SegmentedControl, Switch, TextInput};
+use rune_kit::{Button, ButtonVariant, SegmentedControl, SegmentedLook, Switch, TextInput};
 
 use crate::backend::fan::FanMode;
 use crate::panel::{Panel, View};
@@ -37,8 +37,7 @@ fn preset_dots(s: &Panel) -> El {
         let selected = theme::hex_of(s.red as u8, s.green as u8, s.blue as u8) == *hex;
         let hex = *hex;
         r = r.child(
-            el()
-                .key(format!("preset-{name}"))
+            el().key(format!("preset-{name}"))
                 .role("radio")
                 .label(format!("Preset {name}"))
                 .checked(selected)
@@ -69,20 +68,36 @@ fn action_row(label_text: &str, actions: Vec<El>) -> El {
 // Home — keyboard state at a glance
 // ---------------------------------------------------------------------------
 
-pub fn home(s: &Panel, _cx: &mut Cx<Panel>) -> El {
+pub fn home(s: &Panel, _cx: &mut Cx<Panel>, bp: crate::layout::Breakpoint) -> El {
     let t = tok::theme(true);
     let k = theme::kit();
     let hex = theme::hex_of(s.red as u8, s.green as u8, s.blue as u8);
     let kbd_card = card(
         "Keyboard",
-        if s.kbd.enabled { "on".into() } else { "off".into() },
+        if s.kbd.enabled {
+            "on".into()
+        } else {
+            "off".into()
+        },
         vec![
-            widgets::keyboard_preview(s.red as u8, s.green as u8, s.blue as u8, s.brightness, s.kbd.enabled),
+            widgets::keyboard_preview(
+                s.red as u8,
+                s.green as u8,
+                s.blue as u8,
+                s.brightness,
+                s.kbd.enabled,
+            ),
             row()
                 .key("kbd-meta")
                 .gap(16.)
-                .child(widgets::mono(format!("#{hex}"), theme::glow(s.red as u8, s.green as u8, s.blue as u8)))
-                .child(widgets::mono(format!("{} %", s.kbd.brightness), t.text_secondary))
+                .child(widgets::mono(
+                    format!("#{hex}"),
+                    theme::glow(s.red as u8, s.green as u8, s.blue as u8),
+                ))
+                .child(widgets::mono(
+                    format!("{} %", s.kbd.brightness),
+                    t.text_secondary,
+                ))
                 .child(widgets::meta(format!("backend: {}", s.kbd.backend))),
             action_row(
                 "kbd-goto",
@@ -118,15 +133,21 @@ pub fn home(s: &Panel, _cx: &mut Cx<Panel>) -> El {
                 .collect();
             rows.push(widgets::meta(format!(
                 "CPU {} °C · GPU {} °C",
-                fan.cpu_temp_c.map(|c| c.to_string()).unwrap_or_else(|| "—".into()),
-                fan.gpu_temp_c.map(|c| c.to_string()).unwrap_or_else(|| "—".into()),
+                fan.cpu_temp_c
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "—".into()),
+                fan.gpu_temp_c
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "—".into()),
             )));
             rows.push(action_row(
                 "fan-goto",
-                vec![Button::new("Fans")
-                    .variant(ButtonVariant::Contrast)
-                    .on_press(|s: &mut Panel| s.view = View::Fans)
-                    .build(k)],
+                vec![
+                    Button::new("Fans")
+                        .variant(ButtonVariant::Contrast)
+                        .on_press(|s: &mut Panel| s.view = View::Fans)
+                        .build(k),
+                ],
             ));
             card("Fans", fan.mode.clone(), rows)
         }
@@ -141,16 +162,32 @@ pub fn home(s: &Panel, _cx: &mut Cx<Panel>) -> El {
                 ),
                 action_row(
                     "fan-goto",
-                    vec![Button::new("Fans")
-                        .variant(ButtonVariant::Ghost)
-                        .on_press(|s: &mut Panel| s.view = View::Fans)
-                        .build(k)],
+                    vec![
+                        Button::new("Fans")
+                            .variant(ButtonVariant::Ghost)
+                            .on_press(|s: &mut Panel| s.view = View::Fans)
+                            .build(k),
+                    ],
                 ),
             ],
         ),
     };
 
-    col().key("home").gap(12.).child(kbd_card).child(fan_card)
+    if bp.lanes() == 2 {
+        // Wide windows: Keyboard and Fans side by side (GPUI two-lane
+        // behaviour, restored). Cards keep their keys either way.
+        row()
+            .key("home")
+            .gap(bp.gap())
+            .child(kbd_card.grow(1.))
+            .child(fan_card.grow(1.))
+    } else {
+        col()
+            .key("home")
+            .gap(bp.gap())
+            .child(kbd_card)
+            .child(fan_card)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -327,26 +364,30 @@ pub fn lighting(s: &Panel, _cx: &mut Cx<Panel>) -> El {
 
 pub fn profiles(s: &Panel, _cx: &mut Cx<Panel>) -> El {
     let k = theme::kit();
-    let mut children = vec![row()
-        .key("save-row")
-        .gap(8.)
-        .center_y()
-        .child(
-            TextInput::new(&s.profile_name)
-                .placeholder("name")
-                .label("Profile name")
-                .width(Some(200.))
-                .on_edit(|s: &mut Panel| &mut s.profile_name)
-                .build(k),
-        )
-        .child(
-            Button::new("Save current")
-                .variant(ButtonVariant::Contrast)
-                .on_press(|s: &mut Panel| s.save_profile())
-                .build(k),
-        )];
+    let mut children = vec![
+        row()
+            .key("save-row")
+            .gap(8.)
+            .center_y()
+            .child(
+                TextInput::new(&s.profile_name)
+                    .placeholder("name")
+                    .label("Profile name")
+                    .width(Some(200.))
+                    .on_edit(|s: &mut Panel| &mut s.profile_name)
+                    .build(k),
+            )
+            .child(
+                Button::new("Save current")
+                    .variant(ButtonVariant::Contrast)
+                    .on_press(|s: &mut Panel| s.save_profile())
+                    .build(k),
+            ),
+    ];
     if s.profiles.is_empty() {
-        children.push(widgets::body("No saved profiles yet — name the current colour above."));
+        children.push(widgets::body(
+            "No saved profiles yet — name the current colour above.",
+        ));
     }
     for name in &s.profiles {
         let apply = name.clone();
@@ -378,10 +419,11 @@ pub fn profiles(s: &Panel, _cx: &mut Cx<Panel>) -> El {
                 ),
         );
     }
-    col()
-        .key("profiles")
-        .gap(12.)
-        .child(card("Profiles", format!("{} saved", s.profiles.len()), children))
+    col().key("profiles").gap(12.).child(card(
+        "Profiles",
+        format!("{} saved", s.profiles.len()),
+        children,
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -395,21 +437,28 @@ pub fn fans(s: &Panel, _cx: &mut Cx<Panel>) -> El {
         return col().key("fans").gap(12.).child(card(
             "Fans",
             "unavailable".into(),
-            vec![widgets::body(
-                s.fan_error.clone().unwrap_or_else(|| "no reading yet — is g5fan installed?".into()),
-            )],
+            vec![widgets::body(s.fan_error.clone().unwrap_or_else(|| {
+                "no reading yet — is g5fan installed?".into()
+            }))],
         ));
     };
 
     let current = FanMode::from_status(&fan.mode);
-    let labels: Vec<String> = FanMode::UI_MODES.iter().map(|m| m.label().to_string()).collect();
+    let labels: Vec<String> = FanMode::UI_MODES
+        .iter()
+        .map(|m| m.label().to_string())
+        .collect();
     let selected = current.and_then(|c| FanMode::UI_MODES.iter().position(|m| *m == c));
     let mode_card = card(
         "Mode",
-        current.map(|m| m.label().into()).unwrap_or_else(|| fan.mode.clone()),
+        current
+            .map(|m| m.label().into())
+            .unwrap_or_else(|| fan.mode.clone()),
         vec![
             SegmentedControl::new(&labels, selected)
                 .label("Fan mode")
+                // New upstream look (#11577): recessed groove, lifted pill.
+                .look(SegmentedLook::recessed(k))
                 .width(None)
                 .on_pick(|s: &mut Panel, i: usize, _: &mut rune::Tx| {
                     let m = FanMode::UI_MODES[i];
@@ -477,7 +526,9 @@ pub fn fans(s: &Panel, _cx: &mut Cx<Panel>) -> El {
                 Button::new(load.clone())
                     .variant(ButtonVariant::Ghost)
                     .on_press(move |s: &mut Panel| {
-                        if let Some(points) = s.fan.as_ref().and_then(|f| f.presets.get(&load)).cloned() {
+                        if let Some(points) =
+                            s.fan.as_ref().and_then(|f| f.presets.get(&load)).cloned()
+                        {
                             for (i, p) in points.iter().take(5).enumerate() {
                                 s.curve[i] = [p[0].min(110), p[1].min(100)];
                             }
@@ -491,14 +542,18 @@ pub fn fans(s: &Panel, _cx: &mut Cx<Panel>) -> El {
         curve_children.push(presets);
     }
     if s.curve_dirty {
-        curve_children.push(widgets::meta("unsaved changes — apply writes them to the daemon."));
+        curve_children.push(widgets::meta(
+            "unsaved changes — apply writes them to the daemon.",
+        ));
     }
     curve_children.push(action_row(
         "curve-apply",
-        vec![Button::new("Save and use")
-            .variant(ButtonVariant::Contrast)
-            .on_press(|s: &mut Panel| s.apply_curve())
-            .build(k)],
+        vec![
+            Button::new("Save and use")
+                .variant(ButtonVariant::Contrast)
+                .on_press(|s: &mut Panel| s.apply_curve())
+                .build(k),
+        ],
     ));
     let curve_card = card("Curve", "temp °C → duty %".into(), curve_children);
 

@@ -26,7 +26,9 @@ pub fn title(s: impl Into<String>) -> El {
 /// A card's group label: small, bold, dim. Uppercase because it is a label,
 // not a sentence.
 pub fn label(s: impl Into<String>) -> El {
-    text(s.into().to_uppercase()).font(type_::SECTION).color(theme::faint())
+    text(s.into().to_uppercase())
+        .font(type_::SECTION)
+        .color(theme::faint())
 }
 
 /// Prose: help text, warnings, anything the user has to read rather than scan.
@@ -50,7 +52,13 @@ pub fn mono(s: impl Into<String>, c: Color) -> El {
 
 pub fn card(title_text: &str, readout_text: String, children: Vec<El>) -> El {
     let t = tok::theme(true);
-    let mut inner = col().key("card-body").gap(8.).pt(12.).pr(12.).pb(12.).pl(12.);
+    let mut inner = col()
+        .key("card-body")
+        .gap(8.)
+        .pt(12.)
+        .pr(12.)
+        .pb(12.)
+        .pl(12.);
     for c in children {
         inner = inner.child(c);
     }
@@ -98,16 +106,15 @@ pub fn slider(
     commit: impl Fn(&mut Panel) + Clone + 'static,
 ) -> El {
     let t = tok::theme(true);
-    let (w, h, k, bar) = (220.0, 22.0, 16.0, 4.0);
-    let travel = w - k;
-    let frac = ((value - min) / (max - min)).clamp(0., 1.);
-    let to_value = move |x: f32| ((x - k / 2.0) / travel).clamp(min, max);
-
-    let get2 = get.clone();
-    let set2 = set.clone();
-    let commit2 = commit.clone();
-    let commit3 = commit.clone();
-
+    let k = theme::kit();
+    // The bespoke drag slider is replaced by the kit Slider (upstream):
+    // same row layout (label, track, live value), but pointer, keyboard
+    // arrows/page keys and assistive increment/set-value come from the
+    // component, and `done` separates live drag ticks from the release
+    // commit exactly like the old Phase::Move/Phase::Up split did.
+    let _ = &get; // value is passed in; `get` kept for call-site symmetry
+    let set_live = set.clone();
+    let commit_live = commit.clone();
     row()
         .key(key.to_string())
         .gap(12.)
@@ -120,76 +127,22 @@ pub fn slider(
                 .color(t.text),
         )
         .child(
-            el()
-                .key("slider")
-                .role("slider")
+            rune_kit::Slider::new(key.to_string(), value)
+                .range(min..=max)
+                .step(step)
                 .label(label_text.to_string())
-                .range_value(f64::from(value), f64::from(min), f64::from(max))
-                .range_step(f64::from(step))
-                .on_step(move |s: &mut Panel, steps: i32, _: &mut Tx| {
-                    let v = get2(s);
-                    let nv = (v + steps as f32 * step).clamp(min, max);
-                    set2(s, nv);
-                    commit2(s);
-                })
-                .size(w, h)
-                .motion(tok::motion::SNAPPY)
-                .on_drag(move |s: &mut Panel, d: &mut Drag, tx: &mut Tx| match d.phase {
-                    Phase::Down => {
-                        d.data = get(s);
-                        let knob = k / 2.0 + (d.data - min) / (max - min) * travel;
-                        if (d.x - knob).abs() > k / 2.0 + 2.0 {
-                            // Clicked the track: jump there.
-                            set(s, to_value(d.x));
-                        }
-                    }
-                    Phase::Move => {
-                        let start_knob =
-                            k / 2.0 + (d.data - min) / (max - min) * travel;
-                        let grab = if (d.start_x - start_knob).abs() <= k / 2.0 + 2.0 {
-                            d.start_x - start_knob
-                        } else {
-                            0.0
-                        };
-                        set(s, to_value(d.x - grab));
+                .hide_label()
+                .value_text(valuetext(value))
+                .width(220.)
+                .on_change_tx(move |s: &mut Panel, v: f32, done: bool, tx: &mut Tx| {
+                    set_live(s, v);
+                    if done {
+                        commit_live(s);
+                    } else {
                         tx.instant();
                     }
-                    Phase::Up => {
-                        if d.cancelled() {
-                            set(s, d.data);
-                        } else {
-                            commit3(s);
-                        }
-                    }
                 })
-                .child(
-                    el()
-                        .key("track")
-                        .size(w, bar)
-                        .absolute(0.0, (h - bar) / 2.0)
-                        .radius(bar / 2.0)
-                        .fill(t.control_off)
-                        .a11y_hidden(),
-                )
-                .child(
-                    el()
-                        .key("fill")
-                        .size(k / 2.0 + frac * travel, bar)
-                        .absolute(0.0, (h - bar) / 2.0)
-                        .radius(bar / 2.0)
-                        .fill(theme::accent())
-                        .a11y_hidden(),
-                )
-                .child(
-                    el()
-                        .key("knob")
-                        .size(k, k)
-                        .absolute(frac * travel, (h - k) / 2.0)
-                        .radius(k / 2.0)
-                        .fill(t.knob)
-                        .shadow(1.0, 3.0, t.knob_shadow)
-                        .a11y_hidden(),
-                ),
+                .build(k),
         )
         .child(
             text(valuetext(value))
@@ -223,14 +176,12 @@ pub fn bar(label_text: &str, display: String, frac: f32, fill: Color) -> El {
                 .color(t.text),
         )
         .child(
-            el()
-                .key("track")
+            el().key("track")
                 .size(w, h)
                 .radius(h / 2.)
                 .fill(t.control_track)
                 .child(
-                    el()
-                        .key("fill")
+                    el().key("fill")
                         .size((frac * w).max(if frac > 0. { 6. } else { 0. }), h)
                         .absolute(0., 0.)
                         .radius(h / 2.)
@@ -265,24 +216,34 @@ pub fn bar(label_text: &str, display: String, frac: f32, fill: Color) -> El {
 pub fn keyboard_preview(red: u8, green: u8, blue: u8, brightness: f32, enabled: bool) -> El {
     let t = tok::theme(true);
     let glow = theme::glow(red, green, blue);
-    let alpha = if enabled { brightness.clamp(0., 100.) / 100. } else { 0. };
+    let alpha = if enabled {
+        brightness.clamp(0., 100.) / 100.
+    } else {
+        0.
+    };
     let lit = alpha > 0.02;
-    // Cap labels stay legible with or without the glow: bright ink over the
-    // colour, muted ink over the bare cap.
-    let ink = if lit { theme::white() } else { theme::faint() };
+    // Cap labels stay legible with or without the glow. Over a bright glow
+    // (white at full brightness washed the legends out entirely in the
+    // first snapshot pass) the ink flips dark; over a saturated or dim
+    // glow and the bare cap it stays light/muted.
+    let lum = 0.299 * f32::from(red) + 0.587 * f32::from(green) + 0.114 * f32::from(blue);
+    let ink = if lit && lum * alpha > 150. {
+        theme::black()
+    } else if lit {
+        theme::white()
+    } else {
+        theme::faint()
+    };
     let cap = |key: &str, label: &str, w_units: f32, h: f32| {
         let w = w_units * 30.;
-        let legend_style =
-            rune::TextStyle::new(if h < 28. { 8.5 } else { 10.5 }, 600.);
-        el()
-            .key(format!("k-{key}"))
+        let legend_style = rune::TextStyle::new(if h < 28. { 8.5 } else { 10.5 }, 600.);
+        el().key(format!("k-{key}"))
             .size(w, h)
             .radius(6.)
             .fill(theme::panel2())
             .border(1., theme::line())
             .child(
-                el()
-                    .key("glow")
+                el().key("glow")
                     .size(w, h)
                     .absolute(0., 0.)
                     .radius(6.)
@@ -290,8 +251,7 @@ pub fn keyboard_preview(red: u8, green: u8, blue: u8, brightness: f32, enabled: 
                     .a11y_hidden(),
             )
             .child(
-                el()
-                    .key("legend")
+                el().key("legend")
                     .size(w, h)
                     .absolute(0., 0.)
                     .center()
@@ -404,7 +364,10 @@ pub fn keyboard_preview(red: u8, green: u8, blue: u8, brightness: f32, enabled: 
     col()
         .key("keyboard")
         .role("img")
-        .label(format!("Keyboard preview #{}", theme::hex_of(red, green, blue)))
+        .label(format!(
+            "Keyboard preview #{}",
+            theme::hex_of(red, green, blue)
+        ))
         .gap(5.)
         .fill(t.card)
         .radius(12.)
@@ -455,8 +418,7 @@ pub fn curve_graph(s: &Panel) -> El {
         ("0%", GRAPH_W - 20., GRAPH_H - 11.),
     ] {
         g = g.child(
-            el()
-                .key(format!("axis-{caption}"))
+            el().key(format!("axis-{caption}"))
                 .absolute(ax, ay)
                 .child(text(caption.to_string()).font(axis).color(theme::faint()))
                 .a11y_hidden(),
@@ -466,8 +428,7 @@ pub fn curve_graph(s: &Panel) -> El {
     for temp in [20., 40., 60., 80., 100., 110.] {
         let x = graph_x(temp);
         g = g.child(
-            el()
-                .key(format!("grid-t{temp}"))
+            el().key(format!("grid-t{temp}"))
                 .size(1., GRAPH_H)
                 .absolute(x, 0.)
                 .fill(theme::line())
@@ -477,8 +438,7 @@ pub fn curve_graph(s: &Panel) -> El {
     for duty in [0., 25., 50., 75., 100.] {
         let y = graph_y(duty);
         g = g.child(
-            el()
-                .key(format!("grid-d{duty}"))
+            el().key(format!("grid-d{duty}"))
                 .size(GRAPH_W, 1.)
                 .absolute(0., y)
                 .fill(theme::line())
@@ -488,7 +448,10 @@ pub fn curve_graph(s: &Panel) -> El {
     // Segments between neighbours, as thin rotated bars.
     for i in 0..s.curve.len().saturating_sub(1) {
         let (x0, y0) = (graph_x(s.curve[i][0] as f32), graph_y(s.curve[i][1] as f32));
-        let (x1, y1) = (graph_x(s.curve[i + 1][0] as f32), graph_y(s.curve[i + 1][1] as f32));
+        let (x1, y1) = (
+            graph_x(s.curve[i + 1][0] as f32),
+            graph_y(s.curve[i + 1][1] as f32),
+        );
         let dx = x1 - x0;
         let dy = y1 - y0;
         let len = dx.hypot(dy);
@@ -496,8 +459,7 @@ pub fn curve_graph(s: &Panel) -> El {
             continue;
         }
         g = g.child(
-            el()
-                .key(format!("seg{i}"))
+            el().key(format!("seg{i}"))
                 .size(len, 2.)
                 .absolute((x0 + x1) / 2. - len / 2., (y0 + y1) / 2. - 1.)
                 .radius(1.)
@@ -507,15 +469,17 @@ pub fn curve_graph(s: &Panel) -> El {
         );
     }
     // Live temperature rules.
-    for (i, temp) in [s.fan.as_ref().and_then(|f| f.cpu_temp_c), s.fan.as_ref().and_then(|f| f.gpu_temp_c)]
-        .into_iter()
-        .enumerate()
+    for (i, temp) in [
+        s.fan.as_ref().and_then(|f| f.cpu_temp_c),
+        s.fan.as_ref().and_then(|f| f.gpu_temp_c),
+    ]
+    .into_iter()
+    .enumerate()
     {
         if let Some(c) = temp {
             let x = graph_x(c as f32);
             g = g.child(
-                el()
-                    .key(format!("live-t{i}"))
+                el().key(format!("live-t{i}"))
                     .size(1., GRAPH_H)
                     .absolute(x, 0.)
                     .fill(theme::warn())
@@ -527,10 +491,14 @@ pub fn curve_graph(s: &Panel) -> El {
     for i in 0..s.curve.len() {
         let (px, py) = (graph_x(s.curve[i][0] as f32), graph_y(s.curve[i][1] as f32));
         g = g.child(
-            el()
-                .key(format!("point{i}"))
+            el().key(format!("point{i}"))
                 .role("slider")
-                .label(format!("Curve point {}: {} °C, {} %", i + 1, s.curve[i][0], s.curve[i][1]))
+                .label(format!(
+                    "Curve point {}: {} °C, {} %",
+                    i + 1,
+                    s.curve[i][0],
+                    s.curve[i][1]
+                ))
                 .focusable(true)
                 .size(16., 16.)
                 .absolute(px - 8., py - 8.)
@@ -538,34 +506,38 @@ pub fn curve_graph(s: &Panel) -> El {
                 .fill(theme::white())
                 .border(3., theme::accent())
                 .cursor(rune::Cursor::Pointer)
-                .on_drag(move |s: &mut Panel, d: &mut Drag, tx: &mut Tx| match d.phase {
-                    Phase::Down => {
-                        // Pack temp + duty into the one scratch float (both small).
-                        s.curve_drag = Some(i);
-                        d.data = s.curve[i][0] as f32 * 256. + s.curve[i][1] as f32;
-                    }
-                    Phase::Move => {
-                        let start_t = (d.data / 256.).floor();
-                        let start_d = d.data - start_t * 256.;
-                        let nt = start_t + (d.x - d.start_x) / ((GRAPH_W - 2. * GRAPH_PAD) / 90.);
-                        let nd = start_d - (d.y - d.start_y) / ((GRAPH_H - 2. * GRAPH_PAD) / 100.);
-                        // Read the neighbours' current values, not a stale copy.
-                        let cur = s.curve;
-                        s.curve[i] = clamp_curve_point(&cur, i, nt, nd);
-                        s.curve_dirty = true;
-                        tx.instant();
-                    }
-                    Phase::Up => {
-                        s.curve_drag = None;
-                        if d.cancelled() {
-                            // Put the grabbed point back where the drag found it.
+                .on_drag(
+                    move |s: &mut Panel, d: &mut Drag, tx: &mut Tx| match d.phase {
+                        Phase::Down => {
+                            // Pack temp + duty into the one scratch float (both small).
+                            s.curve_drag = Some(i);
+                            d.data = s.curve[i][0] as f32 * 256. + s.curve[i][1] as f32;
+                        }
+                        Phase::Move => {
                             let start_t = (d.data / 256.).floor();
                             let start_d = d.data - start_t * 256.;
+                            let nt =
+                                start_t + (d.x - d.start_x) / ((GRAPH_W - 2. * GRAPH_PAD) / 90.);
+                            let nd =
+                                start_d - (d.y - d.start_y) / ((GRAPH_H - 2. * GRAPH_PAD) / 100.);
+                            // Read the neighbours' current values, not a stale copy.
                             let cur = s.curve;
-                            s.curve[i] = clamp_curve_point(&cur, i, start_t, start_d);
+                            s.curve[i] = clamp_curve_point(&cur, i, nt, nd);
+                            s.curve_dirty = true;
+                            tx.instant();
                         }
-                    }
-                }),
+                        Phase::Up => {
+                            s.curve_drag = None;
+                            if d.cancelled() {
+                                // Put the grabbed point back where the drag found it.
+                                let start_t = (d.data / 256.).floor();
+                                let start_d = d.data - start_t * 256.;
+                                let cur = s.curve;
+                                s.curve[i] = clamp_curve_point(&cur, i, start_t, start_d);
+                            }
+                        }
+                    },
+                ),
         );
     }
     g
@@ -573,18 +545,23 @@ pub fn curve_graph(s: &Panel) -> El {
 
 /// One fan's duty + rpm, as text plus a bar.
 pub fn fan_gauge(label_text: &str, duty: Option<f32>, rpm: Option<f32>) -> El {
-    col().key(format!("gauge-{label_text}")).gap(4.).child(bar(
-        &format!("{label_text} duty"),
-        duty.map(|d| format!("{d:.0} %")).unwrap_or_else(|| "—".into()),
-        duty.unwrap_or(0.) / 100.,
-        theme::accent(),
-    ))
-    .child(bar(
-        &format!("{label_text} speed"),
-        rpm.map(|r| format!("{r:.0} rpm")).unwrap_or_else(|| "—".into()),
-        (rpm.unwrap_or(0.) / 6000.).clamp(0., 1.),
-        theme::ok(),
-    ))
+    col()
+        .key(format!("gauge-{label_text}"))
+        .gap(4.)
+        .child(bar(
+            &format!("{label_text} duty"),
+            duty.map(|d| format!("{d:.0} %"))
+                .unwrap_or_else(|| "—".into()),
+            duty.unwrap_or(0.) / 100.,
+            theme::accent(),
+        ))
+        .child(bar(
+            &format!("{label_text} speed"),
+            rpm.map(|r| format!("{r:.0} rpm"))
+                .unwrap_or_else(|| "—".into()),
+            (rpm.unwrap_or(0.) / 6000.).clamp(0., 1.),
+            theme::ok(),
+        ))
 }
 
 /// CPU/GPU temperature bars with the daemon ceiling as the scale.
@@ -592,18 +569,33 @@ pub fn temp_gauges(fan: &RawFanStatus) -> El {
     let max = fan.ceiling_c.max(100.) as f32;
     let cpu = fan.cpu_temp_c.map(|c| c as f32).unwrap_or(0.);
     let gpu = fan.gpu_temp_c.map(|c| c as f32).unwrap_or(0.);
-    col().key("temps").gap(4.).child(bar(
-        "CPU",
-        fan.cpu_temp_c.map(|c| format!("{c} °C")).unwrap_or_else(|| "—".into()),
-        cpu / max,
-        if cpu >= max { theme::danger() } else { theme::warn() },
-    ))
-    .child(bar(
-        "GPU",
-        fan.gpu_temp_c.map(|c| format!("{c} °C")).unwrap_or_else(|| "—".into()),
-        gpu / max,
-        if gpu >= max { theme::danger() } else { theme::warn() },
-    ))
+    col()
+        .key("temps")
+        .gap(4.)
+        .child(bar(
+            "CPU",
+            fan.cpu_temp_c
+                .map(|c| format!("{c} °C"))
+                .unwrap_or_else(|| "—".into()),
+            cpu / max,
+            if cpu >= max {
+                theme::danger()
+            } else {
+                theme::warn()
+            },
+        ))
+        .child(bar(
+            "GPU",
+            fan.gpu_temp_c
+                .map(|c| format!("{c} °C"))
+                .unwrap_or_else(|| "—".into()),
+            gpu / max,
+            if gpu >= max {
+                theme::danger()
+            } else {
+                theme::warn()
+            },
+        ))
 }
 
 /// Sparkline of one history series, as a row of vertical mini-bars.
@@ -613,8 +605,7 @@ pub fn sparkline(key: &str, values: &[f32], max: f32, color: Color) -> El {
     for (i, v) in values.iter().rev().take(48).rev().enumerate() {
         let h = 4. + 24. * (v / max).clamp(0., 1.);
         r = r.child(
-            el()
-                .key(format!("b{i}"))
+            el().key(format!("b{i}"))
                 .w(4.)
                 .h(h)
                 .radius(1.)

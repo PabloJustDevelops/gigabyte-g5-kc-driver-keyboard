@@ -3,11 +3,11 @@
 pkgname=g5kbd
 pkgver=0.4.0
 pkgrel=1
-pkgdesc="Keyboard backlight and fan control for Gigabyte G5 (Clevo-ODM) laptops on Linux: kernel driver (CLV0001 -> rgb:kbd), CLIs and GPUI panel"
+pkgdesc="Keyboard backlight and fan control for Gigabyte G5 (Clevo-ODM) laptops on Linux: kernel driver (CLV0001 -> rgb:kbd), CLIs and Rune panel"
 arch=('x86_64')
 url=""
 license=('MIT' 'GPL2')
-# The panel draws itself with GPUI: it needs the Vulkan loader (wgpu), the
+# The panel draws itself with Rune: it needs the Vulkan loader (wgpu), the
 # X11/Wayland client libraries it links against, and fontconfig (zed-font-kit
 # finds the system fonts through it). The Wayland backend is loaded at
 # runtime, so libwayland-client is a hard dependency rather than optional.
@@ -45,6 +45,8 @@ source=(
         "gui/src/views.rs"
         "gui/src/widgets.rs"
         "gui/src/theme.rs"
+        "gui/src/layout.rs"
+        "gui/src/motion.rs"
         "gui/src/backend/mod.rs"
         "gui/src/backend/kbd.rs"
         "gui/src/backend/fan.rs"
@@ -77,7 +79,7 @@ build() {
   # --- kernel module against the running kernel's headers ---
   cd "$srcdir/kernel"
   make || make CC=clang LLVM=1
-  # --- Rust side: a plain cargo build from the workspace root. GPUI is
+  # --- Rust side: a plain cargo build from the workspace root. Rune is
   # compiled as part of the binary; there is no web frontend and no Node
   # toolchain any more, and the shared core is a member rather than a second
   # copy of the curve maths.

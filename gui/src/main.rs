@@ -27,9 +27,15 @@ fn main() {
         min_size: Some((720., 600.)),
         scenes: &[
             ("home", |_| {}),
-            ("lighting", |s: &mut Panel| s.view = g5kbd_gui::panel::View::Lighting),
-            ("profiles", |s: &mut Panel| s.view = g5kbd_gui::panel::View::Profiles),
-            ("fans", |s: &mut Panel| s.view = g5kbd_gui::panel::View::Fans),
+            ("lighting", |s: &mut Panel| {
+                s.view = g5kbd_gui::panel::View::Lighting
+            }),
+            ("profiles", |s: &mut Panel| {
+                s.view = g5kbd_gui::panel::View::Profiles
+            }),
+            ("fans", |s: &mut Panel| {
+                s.view = g5kbd_gui::panel::View::Fans
+            }),
         ],
         poll: Some(Panel::poll),
         ..AppSpec::new("g5kbd — Gigabyte G5", (1040., 680.), Panel::init, view)

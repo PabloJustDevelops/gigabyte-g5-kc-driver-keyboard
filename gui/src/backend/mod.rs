@@ -6,7 +6,7 @@
 // the hardware itself, except for two cheap direct sysfs writes the udev rule
 // already allows the user (brightness while dragging, colour while dragging).
 //
-//   GPUI app  --std::process::Command-->  g5kbd / g5fan CLI
+//   Rune app  --std::process::Command-->  g5kbd / g5fan CLI
 //                (LED node / EC)          (root via pkexec only for fan writes)
 
 pub mod fan;

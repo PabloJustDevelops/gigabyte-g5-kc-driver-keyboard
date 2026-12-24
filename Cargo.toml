@@ -1,4 +1,4 @@
-# One workspace for the whole product: the GPUI panel, the shared core, and the
+# One workspace for the whole product: the Rune panel, the shared core, and the
 # two CLIs that talk to the hardware.
 #
 # They live together because they share one truth: `g5core` owns the fan curve,

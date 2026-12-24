@@ -7,8 +7,8 @@
 //! the runtime calls every frame with the clock — the panel re-reads the
 //! keyboard every second and the fan snapshot every three.
 
-use rune::{Color, Cx, El, ScrollSpec, TextEdit, Tx, col, el, row, text};
 use rune::tok::{self, type_};
+use rune::{Color, Cx, El, ScrollSpec, TextEdit, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, Switch};
 
 use crate::backend::{
@@ -16,6 +16,8 @@ use crate::backend::{
     fan::{FanMode, RawFanStatus},
     kbd::{self, KbState},
 };
+use crate::layout::Breakpoint;
+use crate::motion;
 use crate::theme;
 use crate::views;
 
@@ -579,7 +581,10 @@ impl Panel {
             self.err = Some(problem);
             return;
         }
-        let set: Vec<String> = points.iter().map(|p| format!("{}:{}", p[0], p[1])).collect();
+        let set: Vec<String> = points
+            .iter()
+            .map(|p| format!("{}:{}", p[0], p[1]))
+            .collect();
         let set_refs: Vec<&str> = set.iter().map(String::as_str).collect();
         let mut args = vec!["curve", "set"];
         args.extend(set_refs);
@@ -594,7 +599,9 @@ impl Panel {
     }
 
     pub fn current_fan_mode(&self) -> Option<FanMode> {
-        self.fan.as_ref().and_then(|f| FanMode::from_status(&f.mode))
+        self.fan
+            .as_ref()
+            .and_then(|f| FanMode::from_status(&f.mode))
     }
 }
 
@@ -604,6 +611,9 @@ impl Panel {
 
 /// The view function the runtime calls. Pure: everything comes from `Panel`.
 pub fn view(s: &Panel, cx: &mut Cx<Panel>) -> El {
+    // Width-driven layout (restored from the GPUI panel): the breakpoints
+    // decide rail subtitles, gutter and the wide content cap per frame.
+    let bp = Breakpoint::of(cx.window_size().0);
     let dark = cx.system_dark();
     let t = tok::theme(dark);
     let k = theme::kit();
@@ -611,8 +621,7 @@ pub fn view(s: &Panel, cx: &mut Cx<Panel>) -> El {
     let mut overlays = Vec::new();
     if let Some(err) = &s.err {
         overlays.push(
-            el()
-                .key("toast")
+            el().key("toast")
                 .absolute(12., 12.)
                 .fill(theme::danger())
                 .radius(8.)
@@ -629,8 +638,7 @@ pub fn view(s: &Panel, cx: &mut Cx<Panel>) -> El {
         .children(View::ALL.iter().map(|v| {
             let active = *v == s.view;
             let accent = active && *v == View::Lighting;
-            el()
-                .key(v.title())
+            el().key(v.title())
                 .role("tab")
                 .label(v.title().to_string())
                 .checked(active)
@@ -639,25 +647,36 @@ pub fn view(s: &Panel, cx: &mut Cx<Panel>) -> El {
                 .grow(1.)
                 .center()
                 .radius(8.)
-                .fill(if active { t.indicator } else { Color::TRANSPARENT })
+                .fill(if active {
+                    t.indicator
+                } else {
+                    Color::TRANSPARENT
+                })
                 .hover(if active { t.indicator } else { t.hover })
                 .press(t.press)
+                .motion(motion::feedback())
                 .child(
-                    col()
-                        .gap(2.)
-                        .center()
-                        .child(
+                    {
+                        let mut c = col().gap(2.).center().child(
                             text(v.title().to_string())
                                 .font(type_::LABEL)
                                 .color(if active { t.text } else { t.text_secondary }),
-                        )
-                        .child(
-                            text(v.subtitle().to_string())
-                                .font(type_::LABEL)
-                                .color(if accent { theme::glow(s.red as u8, s.green as u8, s.blue as u8) } else { t.text_secondary })
-                                .a11y_hidden(),
-                        )
-                        .a11y_hidden(),
+                        );
+                        if bp.rail_subtitles() {
+                            c = c.child(
+                                text(v.subtitle().to_string())
+                                    .font(type_::LABEL)
+                                    .color(if accent {
+                                        theme::glow(s.red as u8, s.green as u8, s.blue as u8)
+                                    } else {
+                                        t.text_secondary
+                                    })
+                                    .a11y_hidden(),
+                            );
+                        }
+                        c
+                    }
+                    .a11y_hidden(),
                 )
                 .on_press({
                     let v = *v;
@@ -666,7 +685,7 @@ pub fn view(s: &Panel, cx: &mut Cx<Panel>) -> El {
         }));
 
     let content = match s.view {
-        View::Home => views::home(s, cx),
+        View::Home => views::home(s, cx, bp),
         View::Lighting => views::lighting(s, cx),
         View::Profiles => views::profiles(s, cx),
         View::Fans => views::fans(s, cx),
@@ -719,20 +738,29 @@ pub fn view(s: &Panel, cx: &mut Cx<Panel>) -> El {
         .h_full()
         .fill(t.bg)
         .child(header)
-        .child(rail)            .child(
-                col()
-                    .key("content")
-                    .grow(1.)
-                    .min_h(0.)
-                    .scroll(ScrollSpec { stick_bottom: false })
-                    .px(16.)
+        .child(rail)
+        .child({
+            let mut c = col()
+                .key("content")
+                .grow(1.)
+                .min_h(0.)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .px(bp.gutter())
                 .pt(8.)
                 .pb(16.)
-                .gap(12.)
+                .gap(bp.gap())
+                .motion(motion::switch())
                 .clip_fade(0., 8., 0., 16.)
-                .child(power)
-                .child(content),
-        );
+                .child(power);
+            if let Some(max_w) = bp.content_max_w() {
+                // Wide windows: cap the column instead of stretching
+                // cards to the far corners (GPUI behaviour, restored).
+                c = c.max_w(max_w);
+            }
+            c.child(content)
+        });
 
     rune_kit::root(body, overlays)
 }
