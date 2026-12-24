@@ -1,7 +1,15 @@
-// The root view: navigation, shared state, and the async plumbing that keeps
-// everything fresh without ever blocking the UI thread.
+//! The root view: navigation, shared state, and the async plumbing that keeps
+//! everything fresh without ever blocking the UI thread.
+//!
+//! Rune edition: `Panel` is plain data. The view is a pure function of it, and
+//! every control mutates it through `on_press` / `on_drag` handlers that run
+//! between frames. Periodic hardware polling hangs off `AppSpec::poll`, which
+//! the runtime calls every frame with the clock — the panel re-reads the
+//! keyboard every second and the fan snapshot every three.
 
-use gpui_kit::{App, AppContext as _, Context, Entity, FocusHandle, Subscription, Task, Window};
+use rune::{Color, Cx, El, ScrollSpec, TextEdit, Tx, col, el, row, text};
+use rune::tok::{self, type_};
+use rune_kit::{Button, ButtonVariant, Switch};
 
 use crate::backend::{
     self,
@@ -9,14 +17,12 @@ use crate::backend::{
     kbd::{self, KbState},
 };
 use crate::theme;
+use crate::views;
 
 // The curve type is the daemon's own (`[temperature °C, duty %]`), not a panel
 // invention: the editor hands the same values to `g5fan curve set` that the
 // validator in `g5core` checked.
 use g5core::Point;
-
-use gpui_kit::component::input::InputState;
-use gpui_kit::component::slider::{SliderEvent, SliderState};
 
 // ---------------------------------------------------------------------------
 // History — the readings behind the gauges
@@ -220,20 +226,8 @@ impl View {
             View::Fans => "fan modes, duty and curve",
         }
     }
-}
 
-// ---------------------------------------------------------------------------
-// Slider tags — which slider fired a Change/Release event
-// ---------------------------------------------------------------------------
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum SliderTag {
-    Brightness,
-    Red,
-    Green,
-    Blue,
-    Speed,
-    Duty,
+    pub const ALL: [View; 4] = [View::Home, View::Lighting, View::Profiles, View::Fans];
 }
 
 // ---------------------------------------------------------------------------
@@ -245,21 +239,17 @@ pub struct Panel {
 
     // keyboard state (polled every second)
     pub kbd: KbState,
-
-    // lighting widgets
-    pub brightness: Entity<gpui_kit::component::slider::SliderState>,
-    pub ch_red: Entity<gpui_kit::component::slider::SliderState>,
-    pub ch_green: Entity<gpui_kit::component::slider::SliderState>,
-    pub ch_blue: Entity<gpui_kit::component::slider::SliderState>,
-    pub speed: Entity<gpui_kit::component::slider::SliderState>,
+    pub brightness: f32,
+    pub red: f32,
+    pub green: f32,
+    pub blue: f32,
+    pub effect_speed: f32,
     /// the effect the panel started ("breathe" / "cycle"), if running
     pub effect_mode: Option<&'static str>,
 
-    // hex entry
-    pub hex_input: Entity<gpui_kit::component::input::InputState>,
-
-    // profiles
-    pub profile_name: Entity<gpui_kit::component::input::InputState>,
+    // hex + profile entries
+    pub hex_edit: TextEdit,
+    pub profile_name: TextEdit,
     pub profiles: Vec<String>,
 
     // fans
@@ -268,36 +258,18 @@ pub struct Panel {
     pub watchdog: Option<bool>,
     /// Readings behind the gauges, fed by the same poll that sets `fan`.
     pub history: History,
-    pub duty: Entity<gpui_kit::component::slider::SliderState>,
+    pub duty: f32,
     /// curve editor points, 5 × (temp °C, duty %)
     pub curve: [Point; 5],
-    pub curve_temp: Vec<Entity<gpui_kit::component::slider::SliderState>>,
-    pub curve_duty: Vec<Entity<gpui_kit::component::slider::SliderState>>,
     pub curve_dirty: bool,
     /// Which curve point the pointer is dragging on the graph, if any.
     pub curve_drag: Option<usize>,
 
-    // infra
-    /// One focus handle per sidebar row. The rows are plain divs, so without
-    /// these they cannot be reached with the keyboard at all.
-    pub nav_focus: [FocusHandle; 4],
-    /// One per fan-mode chip, same reason as `nav_focus`.
-    pub mode_focus: Vec<FocusHandle>,
-    /// Bumped on every view change. The fade is keyed on it, so returning to a
-    /// view already seen replays the animation instead of resuming a stale one.
-    pub view_seq: u64,
-    /// Which sidebar row the pointer is over, if any. Hover styling cannot be
-    /// transitioned by the element itself — `.hover()` applies its styles the
-    /// instant the hitbox flips — so the row is told where the pointer is and
-    /// eases toward that value itself.
-    pub hover_nav: Option<usize>,
-    /// Same, for the fan-mode chips.
-    pub hover_mode: Option<usize>,
-    pub tasks: Vec<Task<()>>,
-    pub subs: Vec<Subscription>,
     /// transient error from the last action, cleared on the next success
     pub err: Option<String>,
-    pub busy: bool,
+
+    last_kbd_poll: f64,
+    last_fan_poll: f64,
 }
 
 /// Clamp a proposed curve point so the result still passes `curve_problem`.
@@ -320,50 +292,27 @@ pub fn clamp_curve_point(curve: &[Point], i: usize, temp: f32, duty: f32) -> Poi
     [t.round() as i32, d.round() as i32]
 }
 
+fn fan_read_cached() -> Result<RawFanStatus, String> {
+    let out = backend::run_fan_cli_unprivileged(&["status", "--cached", "--json"])?;
+    serde_json::from_str(&out).map_err(|e| format!("could not parse `g5fan status --json`: {e}"))
+}
+
 impl Panel {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let mut panel = Self::build(window, cx, View::Home);
-        panel.wire_sliders(cx);
-        panel.start_loops(cx);
-        panel.refresh_profiles(cx);
-        panel
-    }
-
-    /// Same panel, pinned to `view` and without the polling loops or the
-    /// profile fetch. `tests/snapshot.rs` uses this to render one view to a
-    /// PNG: a background loop would keep the headless test dispatcher busy and
-    /// the profile fetch would race the first frame.
-    pub fn new_for_snapshot(window: &mut Window, cx: &mut Context<Self>, view: View) -> Self {
-        Self::build(window, cx, view)
-    }
-
-    fn build(window: &mut Window, cx: &mut Context<Self>, view: View) -> Self {
-        // Both reads are plain file/process access, done once synchronously so
-        // the sliders can be seeded with the real values. The startup cost is
-        // one `g5fan status --cached` (~30 ms); the keyboard read is file I/O.
+    /// Initial state. Both reads are plain file/process access, done once
+    /// synchronously so the sliders seed with the real values.
+    pub fn init() -> Self {
+        // Both reads are cheap: the keyboard read is file I/O, the fan read is
+        // one cached CLI call (~30 ms).
         let kbd = kbd::current_state();
         let fan = fan_read_cached();
 
-        let slider = |min: f32, max: f32, value: f32, cx: &mut Context<Self>| {
-            cx.new(|_| {
-                SliderState::new()
-                    .min(min)
-                    .max(max)
-                    .step(1.)
-                    .default_value(value)
-            })
-        };
+        // Seed the trend from the snapshot, so the first frame already has
+        // something to draw rather than a flat line that fills in later.
+        let mut history = History::new();
+        if let Ok(snapshot) = fan.as_ref() {
+            history.record(snapshot);
+        }
 
-        let brightness = slider(0., 100., kbd.brightness as f32, cx);
-        let ch_red = slider(0., 255., kbd.red as f32, cx);
-        let ch_green = slider(0., 255., kbd.green as f32, cx);
-        let ch_blue = slider(0., 255., kbd.blue as f32, cx);
-        let speed = slider(1., 10., 5., cx);
-
-        let hex_input = cx.new(|cx| InputState::new(window, cx).placeholder("rrggbb"));
-        let profile_name = cx.new(|cx| InputState::new(window, cx).placeholder("name"));
-
-        // Curve editor: seed from the saved custom curve (or the shipped one).
         let custom = fan
             .as_ref()
             .ok()
@@ -373,481 +322,417 @@ impl Panel {
         for (i, point) in custom.iter().take(5).enumerate() {
             curve[i] = [point[0].min(110), point[1].min(100)];
         }
-        let curve_temp = (0..5)
-            .map(|i| slider(20., 110., curve[i][0] as f32, cx))
-            .collect();
-        let curve_duty = (0..5)
-            .map(|i| slider(0., 100., curve[i][1] as f32, cx))
-            .collect();
-        let duty = slider(
-            0.,
-            100.,
-            fan.as_ref().ok().and_then(|f| f.manual_duty).unwrap_or(50) as f32,
-            cx,
-        );
-
-        // Seed the trend from the snapshot the sliders were seeded from, so the
-        // first frame already has something to draw rather than a flat line
-        // that fills in three seconds later.
-        let mut history = History::new();
-        if let Ok(snapshot) = fan.as_ref() {
-            history.record(snapshot);
-        }
 
         Panel {
-            view,
+            view: View::Home,
+            brightness: kbd.brightness as f32,
+            red: kbd.red as f32,
+            green: kbd.green as f32,
+            blue: kbd.blue as f32,
+            effect_speed: 5.,
+            effect_mode: kbd.effect_running.then_some("breathe"),
             kbd,
-            brightness,
-            ch_red,
-            ch_green,
-            ch_blue,
-            speed,
-            effect_mode: None,
-            hex_input,
-            profile_name,
+            hex_edit: TextEdit::new(""),
+            profile_name: TextEdit::new(""),
             profiles: Vec::new(),
             fan: fan.ok(),
             fan_error: None,
             watchdog: None,
             history,
-            duty,
+            duty: 50.,
             curve,
-            curve_temp,
-            curve_duty,
             curve_dirty: false,
             curve_drag: None,
-            // `cx.focus_handle()` starts with `tab_stop: false`, which keeps the
-            // handle out of the tab order even though `track_focus` puts it in the
-            // tab-stop map. Without this, Tab walks straight past the sidebar.
-            nav_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
-            mode_focus: FanMode::UI_MODES
-                .iter()
-                .map(|_| cx.focus_handle().tab_stop(true))
-                .collect(),
-            view_seq: 0,
-            hover_nav: None,
-            hover_mode: None,
-            tasks: Vec::new(),
-            subs: Vec::new(),
             err: None,
-            busy: false,
+            last_kbd_poll: f64::MIN / 2.,
+            last_fan_poll: f64::MIN / 2.,
         }
     }
 
-    /// Switch to `view` and arm the fade.
-    ///
-    /// Every caller goes through here rather than assigning `self.view`: the
-    /// mouse handler, the keyboard handler and the snapshot tests each look the
-    /// same from the outside, and a switch that forgot to bump `view_seq` would
-    /// silently not animate.
-    pub fn set_view(&mut self, view: View, cx: &mut Context<Self>) {
-        if self.view == view {
-            return;
+    /// The runtime calls this every frame with seconds since start (virtual
+    /// when headless). Re-read the hardware on a slow cadence; true when
+    /// something changed, so the view re-runs.
+    pub fn poll(s: &mut Panel, t: f64, _tx: &mut Tx) -> bool {
+        let mut changed = false;
+        if t - s.last_kbd_poll >= 1.0 {
+            s.last_kbd_poll = t;
+            let kbd = kbd::current_state();
+            // Keep slider positions the user is not touching in sync with the
+            // hardware (effects animate it underneath us).
+            s.kbd = kbd;
+            changed = true;
         }
-        self.view = view;
-        self.view_seq += 1;
-        cx.notify();
-    }
-
-    /// Record which sidebar row the pointer is over, for the hover transition.
-    pub fn set_hover_nav(&mut self, index: usize, on: bool, cx: &mut Context<Self>) {
-        let next = on.then_some(index);
-        if self.hover_nav != next {
-            self.hover_nav = next;
-            cx.notify();
-        }
-    }
-
-    /// Same, for the fan-mode chips.
-    pub fn set_hover_mode(&mut self, index: usize, on: bool, cx: &mut Context<Self>) {
-        let next = on.then_some(index);
-        if self.hover_mode != next {
-            self.hover_mode = next;
-            cx.notify();
-        }
-    }
-
-    // -- slider wiring --------------------------------------------------------
-
-    /// Connect every SliderState to its action. `Change` fires continuously
-    /// while dragging and writes the sysfs node directly (the udev rule makes
-    /// it world-writable); `Release` spawns the CLI once to persist.
-    fn wire_sliders(&mut self, cx: &mut Context<Self>) {
-        let tag = |s: &Entity<SliderState>, t: SliderTag| (s.clone(), t);
-        let pairs = [
-            tag(&self.brightness, SliderTag::Brightness),
-            tag(&self.ch_red, SliderTag::Red),
-            tag(&self.ch_green, SliderTag::Green),
-            tag(&self.ch_blue, SliderTag::Blue),
-            tag(&self.speed, SliderTag::Speed),
-            tag(&self.duty, SliderTag::Duty),
-        ];
-        for (state, tag) in pairs {
-            // The closure needs its own handle: `state` is still borrowed by
-            // the subscribe() call itself.
-            let emitter = state.clone();
-            let sub = cx.subscribe(&state, move |panel, _emitter, event, cx| {
-                panel.on_slider_event(&emitter, tag, event, cx);
-            });
-            self.subs.push(sub);
-        }
-        for i in 0..5 {
-            let t = self.curve_temp[i].clone();
-            let d = self.curve_duty[i].clone();
-            let sub = cx.subscribe(&t, move |panel, _state, event, cx| {
-                if let SliderEvent::Release(_) = event {
-                    panel.sync_curve_point(i, cx);
+        if t - s.last_fan_poll >= 3.0 {
+            s.last_fan_poll = t;
+            match fan_read_cached() {
+                Ok(status) => {
+                    s.history.record(&status);
+                    s.fan = Some(status);
+                    s.fan_error = None;
                 }
-            });
-            self.subs.push(sub);
-            let sub = cx.subscribe(&d, move |panel, _state, event, cx| {
-                if let SliderEvent::Release(_) = event {
-                    panel.sync_curve_point(i, cx);
-                }
-            });
-            self.subs.push(sub);
-        }
-    }
-
-    fn on_slider_event(
-        &mut self,
-        state: &Entity<SliderState>,
-        tag: SliderTag,
-        event: &SliderEvent,
-        cx: &mut Context<Self>,
-    ) {
-        let value = |state: &Entity<SliderState>, cx: &App| state.read(cx).value().start();
-        match tag {
-            SliderTag::Brightness => {
-                let level = value(state, cx) as u8;
-                match event {
-                    SliderEvent::Change(_) => {
-                        // live write, no CLI spawn mid-drag
-                        let _ = backend::brightness_raw(level);
-                        self.kbd.brightness = level;
-                        cx.notify();
-                    }
-                    SliderEvent::Release(_) => {
-                        self.kbd_action(vec!["brightness".into(), level.to_string()], cx);
-                    }
+                Err(e) => {
+                    // The daemon publishes nothing while stopped; the Fans view
+                    // says so instead of showing a stale reading as live.
+                    s.fan_error = Some(e);
                 }
             }
-            SliderTag::Red | SliderTag::Green | SliderTag::Blue => {
-                let r = value(&self.ch_red, cx) as u8;
-                let g = value(&self.ch_green, cx) as u8;
-                let b = value(&self.ch_blue, cx) as u8;
-                match event {
-                    SliderEvent::Change(_) => {
-                        let _ = backend::color_raw(r, g, b);
-                        self.kbd.red = r;
-                        self.kbd.green = g;
-                        self.kbd.blue = b;
-                        self.kbd.enabled = true;
-                        cx.notify();
-                    }
-                    SliderEvent::Release(_) => {
-                        let hex = format!("{r:02x}{g:02x}{b:02x}");
-                        self.kbd_action(vec!["color".into(), hex], cx);
-                    }
-                }
+            s.watchdog = Some(backend::fan_watchdog_active());
+            s.refresh_profiles();
+            changed = true;
+        }
+        changed
+    }
+
+    fn kbd_action(&mut self, args: &[&str]) {
+        match backend::run_cli(args) {
+            Ok(_) => {
+                self.err = None;
+                self.kbd = kbd::current_state();
+                self.brightness = self.kbd.brightness as f32;
+                self.red = self.kbd.red as f32;
+                self.green = self.kbd.green as f32;
+                self.blue = self.kbd.blue as f32;
             }
-            SliderTag::Speed => {
-                if let SliderEvent::Release(_) = event {
-                    self.apply_effect_speed(state, cx);
-                }
-            }
-            SliderTag::Duty => {
-                if let SliderEvent::Release(_) = event {
-                    let pct = value(state, cx) as u8;
-                    self.fan_action(vec!["manual".into(), pct.to_string()], cx);
-                }
-            }
+            Err(e) => self.err = Some(e),
         }
     }
 
-    fn apply_effect_speed(&mut self, state: &Entity<SliderState>, cx: &mut Context<Self>) {
-        let Some(mode) = self.effect_mode else {
-            return;
-        };
-        let speed = state.read(cx).value().start() as u8;
-        self.kbd_action(
+    fn fan_action(&mut self, args: &[&str]) {
+        match backend::run_fan_cli(args) {
+            Ok(_) => {
+                self.err = None;
+                self.last_fan_poll = f64::MIN / 2.;
+            }
+            Err(e) => self.err = Some(e),
+        }
+    }
+
+    pub fn refresh_now(&mut self) {
+        self.kbd = kbd::current_state();
+        match fan_read_cached() {
+            Ok(status) => {
+                self.history.record(&status);
+                self.fan = Some(status);
+                self.fan_error = None;
+            }
+            Err(e) => self.fan_error = Some(e),
+        }
+        self.refresh_profiles();
+        self.err = None;
+    }
+
+    pub fn set_brightness_live(&mut self, v: f32) {
+        self.brightness = v.clamp(0., 100.);
+        // Live write while dragging: a single sysfs file write the udev rule
+        // allows, instead of a CLI spawn per tick. Release persists it.
+        let _ = backend::brightness_raw(self.brightness as u8);
+    }
+
+    pub fn commit_brightness(&mut self) {
+        let v = self.brightness as u8;
+        self.kbd_action(&["brightness", &v.to_string()]);
+    }
+
+    pub fn set_channel_live(&mut self, ch: usize, v: f32) {
+        let v = v.clamp(0., 255.);
+        match ch {
+            0 => self.red = v,
+            1 => self.green = v,
+            _ => self.blue = v,
+        }
+        let _ = backend::color_raw(self.red as u8, self.green as u8, self.blue as u8);
+    }
+
+    pub fn commit_color(&mut self) {
+        let hex = theme::hex_of(self.red as u8, self.green as u8, self.blue as u8);
+        self.kbd_action(&["color", &hex]);
+    }
+
+    pub fn apply_hex(&mut self) {
+        let raw = self.hex_edit.text.trim().to_string();
+        match theme::parse_hex(&raw) {
+            Some((r, g, b)) => {
+                self.red = r as f32;
+                self.green = g as f32;
+                self.blue = b as f32;
+                self.kbd_action(&["color", &theme::hex_of(r, g, b)]);
+            }
+            None => self.err = Some(format!("`{raw}` is not RRGGBB hex")),
+        }
+    }
+
+    pub fn apply_preset(&mut self, hex: &str) {
+        if let Some((r, g, b)) = theme::parse_hex(hex) {
+            self.red = r as f32;
+            self.green = g as f32;
+            self.blue = b as f32;
+            self.kbd_action(&["color", hex]);
+        }
+    }
+
+    pub fn toggle_power(&mut self) {
+        if self.kbd.enabled {
+            self.kbd_action(&["off"]);
+        } else {
+            self.kbd_action(&["on"]);
+        }
+    }
+
+    pub fn start_effect(&mut self, mode: &'static str) {
+        let hex = theme::hex_of(self.red as u8, self.green as u8, self.blue as u8);
+        let speed = (self.effect_speed as u8).clamp(1, 10).to_string();
+        let args: Vec<String> = if mode == "breathe" {
             vec![
                 "effect".into(),
-                mode.into(),
+                "breathe".into(),
+                "--color".into(),
+                hex,
                 "--speed".into(),
-                speed.to_string(),
+                speed,
                 "--bg".into(),
-            ],
-            cx,
-        );
-    }
-
-    /// One curve point changed on release: copy the sliders into `curve` and
-    /// refresh the editor readout. Applying still goes through the button.
-    fn sync_curve_point(&mut self, i: usize, cx: &mut Context<Self>) {
-        let t = self.curve_temp[i].read(cx).value().start();
-        let d = self.curve_duty[i].read(cx).value().start();
-        self.curve[i] = [t as i32, d as i32];
-        self.curve_dirty = true;
-        cx.notify();
-    }
-
-    /// The live accent: the LED colour when the keyboard is on, otherwise the
-    /// resting accent (everything greys out with the keyboard).
-    pub fn accent(&self) -> gpui_kit::Rgba {
-        if self.kbd.enabled {
-            gpui_kit::rgb(
-                ((self.kbd.red as u32) << 16)
-                    | ((self.kbd.green as u32) << 8)
-                    | self.kbd.blue as u32,
-            )
+            ]
         } else {
-            theme::ACCENT
-        }
-    }
-
-    /// Glow strength 0..1 from the brightness — drives the keycap tint.
-    pub fn glow(&self) -> f32 {
-        if self.kbd.enabled {
-            0.15 + 0.85 * (self.kbd.brightness as f32 / 100.)
-        } else {
-            0.
-        }
-    }
-
-    // -- async plumbing -----------------------------------------------------
-
-    /// Run blocking work on the background executor, then update this panel.
-    pub fn dispatch<R, F, C>(&mut self, cx: &mut Context<Self>, work: F, after: C)
-    where
-        R: Send + 'static,
-        F: FnOnce() -> R + Send + 'static,
-        C: FnOnce(&mut Self, R, &mut Context<Self>) + 'static,
-    {
-        let task = cx.spawn(async move |this, cx| {
-            let result = cx.background_spawn(async move { work() }).await;
-            let _ = this.update(cx, |panel, cx| after(panel, result, cx));
-        });
-        self.tasks.push(task);
-    }
-
-    /// A CLI action: run `g5kbd`, surface the error banner, refresh state.
-    pub fn kbd_action(&mut self, args: Vec<String>, cx: &mut Context<Self>) {
-        self.busy = true;
-        self.err = None;
-        cx.notify();
-        self.dispatch(
-            cx,
-            move || backend::run_cli(&args.iter().map(String::as_str).collect::<Vec<_>>()),
-            |panel, result, cx| {
-                panel.busy = false;
-                if let Err(e) = result {
-                    panel.err = Some(e);
-                }
-                panel.kbd = kbd::current_state();
-                cx.notify();
-            },
-        );
-    }
-
-    /// A privileged fan action, through pkexec + polkit.
-    pub fn fan_action(&mut self, args: Vec<String>, cx: &mut Context<Self>) {
-        self.busy = true;
-        self.err = None;
-        cx.notify();
-        self.dispatch(
-            cx,
-            move || backend::run_fan_cli(&args.iter().map(String::as_str).collect::<Vec<_>>()),
-            |panel, result, cx| {
-                panel.busy = false;
-                match result {
-                    Err(e) => panel.err = Some(e),
-                    Ok(_) => panel.err = None,
-                }
-                panel.poll_fans_now(cx);
-            },
-        );
-    }
-
-    /// Move curve point `i` to (`temp`, `duty`), keeping the curve valid.
-    ///
-    /// The graph enforces [`clamp_curve_point`] while the pointer is down, so
-    /// the editor can never hold a curve the daemon would refuse.
-    pub fn move_curve_point(
-        &mut self,
-        i: usize,
-        temp: f32,
-        duty: f32,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let [t, d] = clamp_curve_point(&self.curve, i, temp, duty);
-        self.curve[i] = [t, d];
-        // The sliders are the keyboard path onto the same five values; leaving
-        // them behind would show one curve while another was being edited.
-        self.curve_temp[i].update(cx, |s, cx| s.set_value(t as f32, window, cx));
-        self.curve_duty[i].update(cx, |s, cx| s.set_value(d as f32, window, cx));
-        self.curve_dirty = true;
-        cx.notify();
-    }
-
-    /// Pick up curve point `i` for dragging.
-    pub fn begin_curve_drag(&mut self, i: usize, cx: &mut Context<Self>) {
-        self.curve_drag = Some(i);
-        cx.notify();
-    }
-
-    pub fn end_curve_drag(&mut self, cx: &mut Context<Self>) {
-        if self.curve_drag.take().is_some() {
-            cx.notify();
-        }
-    }
-
-    /// Fill the trend with a synthetic ramp built from the current snapshot.
-    ///
-    /// The real history needs a minute of uptime to have anything to draw, so
-    /// without this the sparklines would never appear in a snapshot and the one
-    /// piece of the gauges that cannot be checked from the code would be the
-    /// one nobody ever looked at. `tests/snapshot.rs` calls it; nothing in the
-    /// app does.
-    pub fn seed_history(&mut self, steps: usize) {
-        let Some(snapshot) = self.fan.clone() else {
-            return;
+            vec![
+                "effect".into(),
+                "cycle".into(),
+                "--speed".into(),
+                speed,
+                "--bg".into(),
+            ]
         };
-        self.history = History::new();
-        let mut previous = snapshot.clone();
-        for step in 0..steps {
-            // A plausible shape rather than noise: idle, then a load, then back
-            // down. What is being checked is that the line is drawn at all.
-            let phase = step as f32 / steps.max(1) as f32;
-            let wave = (phase * std::f32::consts::PI * 2.).sin();
-            let mut next = previous.clone();
-            for (i, fan) in next.fans.iter_mut().enumerate() {
-                let swing = 10. + 22. * wave + i as f32 * 6.;
-                fan.duty_pct = Some((50. + swing).clamp(0., 100.) as u8);
-                fan.rpm = Some((2400. + 900. * wave + i as f32 * 400.).max(0.) as u32);
+        let owned: Vec<String> = args;
+        let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
+        match backend::run_cli(&refs) {
+            Ok(_) => {
+                self.err = None;
+                self.effect_mode = Some(mode);
             }
-            next.cpu_temp_c = Some((52. + 14. * wave).round() as i32);
-            next.gpu_temp_c = Some((48. + 9. * wave).round() as i32);
-            self.history.record(&next);
-            previous = next;
+            Err(e) => self.err = Some(e),
         }
     }
 
-    /// Record a fresh fan snapshot.
-    ///
-    /// Everything that lands a snapshot goes through here rather than assigning
-    /// `fan` directly: the gauges' trend is fed from the same value, and a poll
-    /// that skipped it would leave a flat line nobody could explain.
-    pub fn set_fan(&mut self, fan: RawFanStatus) {
-        self.history.record(&fan);
-        self.fan = Some(fan);
-    }
-
-    pub fn poll_fans_now(&mut self, cx: &mut Context<Self>) {
-        self.dispatch(cx, fan_read_cached, |panel, result, _cx| match result {
-            Ok(fan) => {
-                panel.set_fan(fan);
-                panel.fan_error = None;
+    pub fn stop_effect(&mut self) {
+        match backend::run_cli(&["effect", "stop"]) {
+            Ok(_) => {
+                self.err = None;
+                self.effect_mode = None;
+                self.kbd = kbd::current_state();
             }
-            Err(e) => panel.fan_error = Some(e),
-        });
-    }
-    pub fn refresh_profiles(&mut self, cx: &mut Context<Self>) {
-        self.dispatch(
-            cx,
-            || backend::run_cli(&["profile", "list"]),
-            |panel, result, cx| {
-                panel.profiles = result
-                    .map(|out| out.lines().map(str::to_string).collect())
-                    .unwrap_or_default();
-                cx.notify();
-            },
-        );
+            Err(e) => self.err = Some(e),
+        }
     }
 
-    // -- poll loops ----------------------------------------------------------
+    pub fn refresh_profiles(&mut self) {
+        self.profiles = backend::run_cli(&["profile", "list"])
+            .map(|out| out.lines().map(str::to_string).collect())
+            .unwrap_or_default();
+    }
 
-    fn start_loops(&mut self, cx: &mut Context<Self>) {
-        // keyboard state, once a second (file reads)
-        let kbd_loop = cx.spawn(async move |this, cx| {
-            loop {
-                let state = cx.background_spawn(async { kbd::current_state() }).await;
-                let _ = this.update(cx, |panel, cx| {
-                    panel.kbd = state;
-                    cx.notify();
-                });
-                cx.background_executor()
-                    .timer(std::time::Duration::from_secs(1))
-                    .await;
+    pub fn save_profile(&mut self) {
+        let name = self.profile_name.text.trim().to_string();
+        if name.is_empty() {
+            self.err = Some("name the profile first".into());
+            return;
+        }
+        match backend::run_cli(&["profile", "save", &name]) {
+            Ok(_) => {
+                self.err = None;
+                self.profile_name = TextEdit::new("");
+                self.refresh_profiles();
             }
-        });
-
-        // fan snapshot + watchdog, every three seconds
-        let fan_loop = cx.spawn(async move |this, cx| {
-            loop {
-                let fan = cx.background_spawn(async { fan_read_cached() }).await;
-                let wd = cx
-                    .background_spawn(async { backend::fan_watchdog_active() })
-                    .await;
-                let _ = this.update(cx, |panel, cx| {
-                    match fan {
-                        Ok(fan) => {
-                            panel.set_fan(fan);
-                            panel.fan_error = None;
-                        }
-                        Err(e) => panel.fan_error = Some(e),
-                    }
-                    panel.watchdog = Some(wd);
-                    cx.notify();
-                });
-                cx.background_executor()
-                    .timer(std::time::Duration::from_secs(3))
-                    .await;
-            }
-        });
-
-        self.tasks.push(kbd_loop);
-        self.tasks.push(fan_loop);
+            Err(e) => self.err = Some(e),
+        }
     }
-}
 
-/// One `g5fan status --cached --json`, parsed. The snapshot is world-readable
-/// and the command never elevates, so this is safe to call from anywhere.
-fn fan_read_cached() -> Result<RawFanStatus, String> {
-    let out = backend::run_fan_cli_unprivileged(&["status", "--cached", "--json"])?;
-    serde_json::from_str(&out).map_err(|e| format!("could not parse `g5fan status --json`: {e}"))
-}
+    pub fn apply_profile(&mut self, name: &str) {
+        self.kbd_action(&["profile", name]);
+    }
 
-impl Panel {
-    /// Write the edited curve and select custom, mirroring the web panel's
+    pub fn delete_profile(&mut self, name: &str) {
+        match backend::run_cli(&["profile", "delete", name]) {
+            Ok(_) => {
+                self.err = None;
+                self.refresh_profiles();
+            }
+            Err(e) => self.err = Some(e),
+        }
+    }
+
+    pub fn set_fan_mode(&mut self, mode: FanMode) {
+        self.fan_action(&[mode.as_cli_arg()]);
+        // Curve modes show the editor; direct modes apply at once.
+        if mode == FanMode::Custom {
+            self.curve_dirty = false;
+        }
+    }
+
+    pub fn apply_manual(&mut self) {
+        let duty = (self.duty as u8).clamp(0, 100).to_string();
+        self.fan_action(&["manual", &duty]);
+    }
+
+    /// Write the edited curve and select custom, mirroring the old panel's
     /// "Save and use" button. Validation mirrors `g5fan curve set`.
-    pub fn apply_curve(&mut self, cx: &mut Context<Self>) {
+    pub fn apply_curve(&mut self) {
         let points: Vec<Point> = self.curve.to_vec();
         if let Some(problem) = backend::fan::curve_problem(&points) {
             self.err = Some(problem);
-            cx.notify();
             return;
         }
-        let mut args = vec!["curve".to_string(), "set".to_string()];
-        args.extend(points.iter().map(|p| format!("{}:{}", p[0], p[1])));
-        self.fan_action(args, cx);
-        self.curve_dirty = false;
+        let set: Vec<String> = points.iter().map(|p| format!("{}:{}", p[0], p[1])).collect();
+        let set_refs: Vec<&str> = set.iter().map(String::as_str).collect();
+        let mut args = vec!["curve", "set"];
+        args.extend(set_refs);
+        match backend::run_fan_cli(&args) {
+            Ok(_) => {
+                self.err = None;
+                self.curve_dirty = false;
+                self.fan_action(&["custom"]);
+            }
+            Err(e) => self.err = Some(e),
+        }
     }
 
-    pub fn reset_curve(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let shipped = self
-            .fan
-            .as_ref()
-            .and_then(|f| f.presets.get("custom"))
-            .cloned()
-            .unwrap_or_else(|| vec![[50, 25], [65, 40], [75, 60], [85, 80], [95, 100]]);
-        for (i, p) in shipped.iter().take(5).enumerate() {
-            self.curve[i] = [p[0], p[1]];
-            self.curve_temp[i].update(cx, |s, cx| s.set_value(p[0] as f32, window, cx));
-            self.curve_duty[i].update(cx, |s, cx| s.set_value(p[1] as f32, window, cx));
-        }
-        self.curve_dirty = true;
-        cx.notify();
+    pub fn current_fan_mode(&self) -> Option<FanMode> {
+        self.fan.as_ref().and_then(|f| FanMode::from_status(&f.mode))
     }
+}
+
+// ---------------------------------------------------------------------------
+// Root view: sidebar + content + error toast
+// ---------------------------------------------------------------------------
+
+/// The view function the runtime calls. Pure: everything comes from `Panel`.
+pub fn view(s: &Panel, cx: &mut Cx<Panel>) -> El {
+    let dark = cx.system_dark();
+    let t = tok::theme(dark);
+    let k = theme::kit();
+
+    let mut overlays = Vec::new();
+    if let Some(err) = &s.err {
+        overlays.push(
+            el()
+                .key("toast")
+                .absolute(12., 12.)
+                .fill(theme::danger())
+                .radius(8.)
+                .padding(12.)
+                .child(text(err.clone()).color(theme::white())),
+        );
+    }
+
+    let rail = row()
+        .key("nav")
+        .role("tablist")
+        .label("Views")
+        .gap(4.)
+        .children(View::ALL.iter().map(|v| {
+            let active = *v == s.view;
+            let accent = active && *v == View::Lighting;
+            el()
+                .key(v.title())
+                .role("tab")
+                .label(v.title().to_string())
+                .checked(active)
+                .focusable(true)
+                .h(40.)
+                .grow(1.)
+                .center()
+                .radius(8.)
+                .fill(if active { t.indicator } else { Color::TRANSPARENT })
+                .hover(if active { t.indicator } else { t.hover })
+                .press(t.press)
+                .child(
+                    col()
+                        .gap(2.)
+                        .center()
+                        .child(
+                            text(v.title().to_string())
+                                .font(type_::LABEL)
+                                .color(if active { t.text } else { t.text_secondary }),
+                        )
+                        .child(
+                            text(v.subtitle().to_string())
+                                .font(type_::LABEL)
+                                .color(if accent { theme::glow(s.red as u8, s.green as u8, s.blue as u8) } else { t.text_secondary })
+                                .a11y_hidden(),
+                        )
+                        .a11y_hidden(),
+                )
+                .on_press({
+                    let v = *v;
+                    move |s: &mut Panel| s.view = v
+                })
+        }));
+
+    let content = match s.view {
+        View::Home => views::home(s, cx),
+        View::Lighting => views::lighting(s, cx),
+        View::Profiles => views::profiles(s, cx),
+        View::Fans => views::fans(s, cx),
+    };
+
+    let header = row()
+        .key("header")
+        .h(52.)
+        .w_full()
+        .center_y()
+        .justify_between()
+        .px(16.)
+        .child(
+            row()
+                .gap(10.)
+                .center_y()
+                .child(text("g5kbd".to_string()).font(type_::TITLE).color(t.text))
+                .child(
+                    text(format!("v{}", env!("CARGO_PKG_VERSION")))
+                        .font(type_::LABEL)
+                        .color(t.text_secondary),
+                ),
+        )
+        .child(
+            Button::new("Refresh")
+                .variant(ButtonVariant::Ghost)
+                .on_press(|s: &mut Panel| s.refresh_now())
+                .build(k),
+        );
+
+    let power = row()
+        .key("power-row")
+        .gap(8.)
+        .center_y()
+        .child(
+            Switch::new(s.kbd.enabled)
+                .label("Keyboard power")
+                .on_toggle(|s: &mut Panel| s.toggle_power())
+                .build(k),
+        )
+        .child(
+            text(if s.kbd.enabled { "On" } else { "Off" }.to_string())
+                .font(type_::BODY)
+                .color(t.text),
+        );
+
+    let body = col()
+        .key("frame")
+        .w_full()
+        .h_full()
+        .fill(t.bg)
+        .child(header)
+        .child(rail)            .child(
+                col()
+                    .key("content")
+                    .grow(1.)
+                    .min_h(0.)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .px(16.)
+                .pt(8.)
+                .pb(16.)
+                .gap(12.)
+                .clip_fade(0., 8., 0., 16.)
+                .child(power)
+                .child(content),
+        );
+
+    rune_kit::root(body, overlays)
 }

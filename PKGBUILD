@@ -39,10 +39,8 @@ source=(
         "kernel/Makefile"
         "kernel/99-g5kbd.rules"
         "gui/Cargo.toml"
-        "gui/src/layout.rs"
         "gui/src/lib.rs"
         "gui/src/main.rs"
-        "gui/src/motion.rs"
         "gui/src/panel.rs"
         "gui/src/views.rs"
         "gui/src/widgets.rs"
@@ -51,9 +49,9 @@ source=(
         "gui/src/backend/kbd.rs"
         "gui/src/backend/fan.rs"
         "gui/tests/snapshot.rs"
-        # IBM Plex is compiled into the binary (see theme.rs), so the panel
-        # does not depend on any font being installed system-wide. The OFL
-        # requires the licence to travel with the fonts.
+        # Inter travels with the Rune theme crate, so the panel does not
+        # depend on any font being installed system-wide. These stay shipped
+        # for offline builds that vendor every input.
         "gui/fonts/IBMPlexSans-Regular.ttf"
         "gui/fonts/IBMPlexSans-Bold.ttf"
         "gui/fonts/IBMPlexMono-Regular.ttf"

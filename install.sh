@@ -182,7 +182,7 @@ if [ -d /sys/class/leds/rgb:kbd ]; then
 fi
 
 # ---------- 4. panel (GPUI: one Rust binary) ----------
-# No web frontend and no Node toolchain any more: gpui draws the window itself.
+# No web frontend and no Node toolchain any more: Rune draws the window itself.
 # The first build downloads and compiles the GPUI tree, which takes a few
 # minutes; afterwards it is incremental.
 if [ "$NO_GUI" = 0 ] && command -v cargo >/dev/null 2>&1; then

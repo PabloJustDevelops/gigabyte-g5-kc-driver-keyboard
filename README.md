@@ -73,25 +73,27 @@ g5kbd-gui
 ```
 
 A dark control panel with a live keyboard preview that glows in the current
-colour, colour presets + a native picker + RGB sliders + hex entry,
-brightness/power, saved colour profiles, and the breathe/cycle effects with
-speed. The **Fans** page has the five fan modes, live per-fan duty and RPM
-gauges, CPU/GPU temperature gauges, a manual-duty slider and a five-point
-curve editor. Built with **[GPUI](https://gpui.rs)** (Zed's GPU-accelerated UI
-framework) and the `gpui-component` widget set: it ships as one Rust binary,
-with no web view and no Node toolchain. Every change goes through the
-`g5kbd`/`g5fan` CLIs, so the panel never touches the hardware itself. The
-keyboard needs no privileges (the udev rule grants the LED node to the `wheel`
-group), and neither does *looking* at the fans — the panel draws the reading
-the fan daemon last published, so polling it never raises a password dialog.
-Only fan **changes** authenticate, through polkit, because the EC is
-root-only.
+colour, colour presets + hex entry + RGB sliders, brightness/power, saved
+colour profiles, and the breathe/cycle effects with speed. The **Fans** page
+has the five fan modes, live per-fan duty and RPM gauges, CPU/GPU temperature
+gauges, a manual-duty slider and a five-point draggable curve editor. Built
+with **[Rune](https://github.com/anomalyco/rune)** (a GPU-accelerated native UI
+framework) and its `rune-kit` component set (`Button`, `Switch`, `TextInput`,
+`SegmentedControl`): it ships as one Rust binary, with no web view and no
+Node toolchain. Rune is pre-release, so `gui/Cargo.toml` pins a rev of its
+`dev` branch. Every change goes through the `g5kbd`/`g5fan` CLIs, so the
+panel never touches the hardware itself. The keyboard needs no privileges (the
+udev rule grants the LED node to the `wheel` group), and neither does
+*looking* at the fans — the panel draws the reading the fan daemon last
+published, so polling it never raises a password dialog. Only fan **changes**
+authenticate, through polkit, because the EC is root-only.
 
 To hack on the panel alone (no driver needed): install the CLIs with
 `sudo ./install.sh --no-gui`, then `cargo run -p g5kbd-gui` from the repository
 root — the panel drives
-whatever `g5kbd`/`g5fan` are on `$PATH`. The first build compiles the GPUI tree
-and takes a few minutes; after that it is incremental.
+whatever `g5kbd`/`g5fan` are on `$PATH`. The first build compiles the Rune tree
+and takes a few minutes; after that it is incremental. Every view renders
+headless too: `cargo run -p g5kbd-gui -- --snap out.png --scene fans`.
 
 ## CLI
 
