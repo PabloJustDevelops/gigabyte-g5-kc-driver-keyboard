@@ -20,8 +20,10 @@ fn main() {
     // 1040×680 is the shipped window: wide enough for the curve graph next to
     // the gauges, small enough for a laptop screen. The runtime polls the
     // keyboard every second and the fan snapshot every three (see
-    // `Panel::poll`), so nothing here ever blocks a frame on the hardware.
-    rune::run(AppSpec::<Panel> {
+    // `Panel::poll`), so nothing here ever blocks a frame on the hardware:
+    // CLI work (pkexec included) runs on task threads and applies its
+    // result through the app handle stored in the panel.
+    let spec = AppSpec::<Panel> {
         fonts: rune_theme_opencode::FONTS,
         families: rune_theme_opencode::FAMILIES,
         min_size: Some((720., 600.)),
@@ -39,5 +41,13 @@ fn main() {
         ],
         poll: Some(Panel::poll),
         ..AppSpec::new("g5kbd — Gigabyte G5", (1040., 680.), Panel::init, view)
-    });
+    };
+    let app = rune::App::new(spec);
+    let handle = app.handle();
+    app.init(move || {
+        let mut panel = Panel::init();
+        panel.handle = Some(handle);
+        panel
+    })
+    .run();
 }

@@ -14,7 +14,54 @@
 
 use rune::{Env, Runtime};
 
-use g5kbd_gui::panel::{self, Panel, View};
+use g5kbd_gui::backend::fan::{RawFanReading, RawFanStatus};
+use g5kbd_gui::panel::{self, History, Panel, View};
+
+/// A fan status fixture, so the curve tests run on machines without the
+/// daemon (CI) instead of returning early.
+fn fixture_fan(stale: bool) -> RawFanStatus {
+    RawFanStatus {
+        mode: "manual".into(),
+        backend: "ec".into(),
+        driver: true,
+        manual_duty: Some(50),
+        curve: None,
+        custom_curve: vec![[50, 25], [65, 40], [75, 60], [85, 80], [95, 100]],
+        presets: Default::default(),
+        fans: vec![
+            RawFanReading {
+                label: "CPU".into(),
+                duty_pct: Some(47),
+                rpm: Some(2691),
+                tacho: None,
+            },
+            RawFanReading {
+                label: "GPU".into(),
+                duty_pct: Some(44),
+                rpm: Some(2604),
+                tacho: None,
+            },
+        ],
+        cpu_temp_c: Some(69),
+        gpu_temp_c: Some(44),
+        ceiling_c: 100.,
+        daemon: !stale,
+        generated: 0.,
+        age_s: 42.,
+        stale,
+    }
+}
+
+/// Fans runtime with the fixture injected when the machine has no daemon
+/// reading of its own.
+fn fans_runtime(size: (f32, f32)) -> Runtime<Panel> {
+    let mut rt = runtime_sized(View::Fans, size);
+    if rt.state.fan.is_none() {
+        rt.state.fan = Some(fixture_fan(false));
+        rt.frame(1.0 / 60.0);
+    }
+    rt
+}
 
 /// One headless panel, already framed once. `size` defaults to the shipped
 /// window; pass a taller one when the test drives something below the fold
@@ -97,12 +144,7 @@ fn tapping_a_tab_switches_the_view() {
 
 #[test]
 fn dragging_a_curve_point_stays_legal() {
-    let mut rt = runtime_sized(View::Fans, (1040., 1400.));
-    if rt.state.fan.is_none() {
-        // The graph only exists with a reading; without hardware there is
-        // nothing to drag.
-        return;
-    }
+    let mut rt = fans_runtime((1040., 1400.));
     let before = rt.state.curve;
     let (x, y) = rt.find("point2").expect("curve point 2");
     rt.pointer_down(x, y);
@@ -144,5 +186,45 @@ fn keyboard_input_reaches_the_hex_field() {
         rt.state.hex_edit.text.contains("ff0066"),
         "typed hex lands in the field, got {:?}",
         rt.state.hex_edit.text
+    );
+}
+
+#[test]
+fn arrow_keys_edit_the_focused_curve_point() {
+    use rune::{Key, KeyEvent, Mods};
+    let mut rt = fans_runtime((1040., 1400.));
+    let before = rt.state.curve[2];
+    // Focus point 3 (index 2) with a tap, then drive it with the keyboard:
+    // Right = +1C, Up = +1% duty, both through the same clamp as the drag.
+    tap(&mut rt, "point2");
+    for key in [Key::Right, Key::Up] {
+        rt.key(KeyEvent {
+            key,
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(rt.state.curve[2], [before[0] + 1, before[1] + 1]);
+    assert_eq!(
+        g5kbd_gui::backend::fan::curve_problem(&rt.state.curve),
+        None,
+        "keyboard edits stay legal"
+    );
+    assert!(
+        rt.state.curve_dirty,
+        "a keyboard edit marks the curve dirty"
+    );
+}
+
+#[test]
+fn stale_readings_are_labelled_not_presented_as_live() {
+    let mut rt = runtime_sized(View::Fans, (1040., 1400.));
+    rt.state.fan = Some(fixture_fan(true));
+    rt.state.history = History::new();
+    // A pointer tap is what makes the headless runtime rerun the view.
+    tap(&mut rt, "Fans");
+    assert!(
+        rt.find("stale-banner").is_some(),
+        "a stale snapshot shows the stale banner instead of live gauges"
     );
 }

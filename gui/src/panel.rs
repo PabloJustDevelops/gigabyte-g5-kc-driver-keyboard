@@ -8,7 +8,7 @@
 //! keyboard every second and the fan snapshot every three.
 
 use rune::tok::{self, type_};
-use rune::{Color, Cx, El, ScrollSpec, TextEdit, Tx, col, el, row, text};
+use rune::{AppHandle, Color, Cx, El, ScrollSpec, TextEdit, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, Switch};
 
 use crate::backend::{
@@ -112,90 +112,43 @@ impl History {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// One saved profile, parsed from a `g5kbd profile list` TSV line:
+/// `<name>\t<rrggbb>\t<brightness>\t<on|off>`. The name is the first field
+/// and may contain spaces; everything after the first tab is fields, never
+/// part of the name passed back to the CLI.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Profile {
+    pub name: String,
+    pub hex: String,
+    pub brightness: String,
+    pub on: Option<bool>,
+}
 
-    /// A panel is expensive to build in a unit test (it reads the hardware), so
-    /// the clamping is tested as the free function it is.
-    use super::clamp_curve_point as clamp;
-
-    #[test]
-    fn a_point_cannot_be_dragged_past_its_neighbours() {
-        let curve = [[50, 25], [65, 40], [75, 60], [85, 80], [95, 100]];
-        // Dragging the middle point far to the left stops one degree above its
-        // predecessor; the same drag upward stops at the duty of the point to
-        // its right, because duty may not fall as the curve heats — the two
-        // bounds belong to the same drag, not to two different ones.
-        assert_eq!(clamp(&curve, 2, 10., 90.), [66, 80]);
-        // And the other way: one degree below its successor's temperature, no
-        // lower than its predecessor's duty.
-        assert_eq!(clamp(&curve, 2, 200., 10.), [84, 40]);
+pub fn parse_profile_line(line: &str) -> Option<Profile> {
+    let mut fields = line.split('\t');
+    let name = fields.next()?.trim();
+    if name.is_empty() {
+        return None;
     }
-
-    #[test]
-    fn duty_never_falls_as_the_curve_heats() {
-        let curve = [[50, 25], [65, 40], [75, 60], [85, 80], [95, 100]];
-        // Pulling the last point's duty down stops at its predecessor's.
-        assert_eq!(clamp(&curve, 4, 95., 0.), [95, 80]);
-        // The first point has no predecessor, so only the absolute bounds apply.
-        assert_eq!(clamp(&curve, 0, -50., -50.), [20, 0]);
-        assert_eq!(clamp(&curve, 4, 500., 500.), [110, 100]);
-    }
-
-    #[test]
-    fn every_clamped_point_survives_the_validators() {
-        let mut curve = [[50, 25], [65, 40], [75, 60], [85, 80], [95, 100]];
-        // Drag each point hard in each direction: whatever the pointer does, the
-        // curve the CLI would be handed has to stay legal.
-        for i in 0..curve.len() {
-            for (temp, duty) in [(0., 0.), (200., 100.), (10., 90.), (200., 0.)] {
-                curve[i] = clamp(&curve, i, temp, duty);
-                assert_eq!(
-                    crate::backend::fan::curve_problem(&curve),
-                    None,
-                    "point {i} dragged to {temp}/{duty} broke the curve"
-                );
-            }
+    let mut profile = Profile {
+        name: name.to_string(),
+        hex: String::new(),
+        brightness: String::new(),
+        on: None,
+    };
+    for tok in fields {
+        let tok = tok.trim();
+        if tok.len() == 6 && tok.chars().all(|c| c.is_ascii_hexdigit()) {
+            profile.hex = tok.to_string();
+        } else if tok == "on" {
+            profile.on = Some(true);
+        } else if tok == "off" {
+            profile.on = Some(false);
+        } else {
+            profile.brightness = tok.to_string();
         }
     }
-
-    fn snapshot(duty: u8, rpm: u32, cpu: i32) -> RawFanStatus {
-        serde_json::from_str(&format!(
-            r#"{{"mode":"auto","backend":"ec","driver":true,"manual_duty":null,
-                 "curve":null,"custom_curve":[],"presets":{{}},
-                 "fans":[{{"label":"CPU","duty_pct":{duty},"rpm":{rpm}}},
-                         {{"label":"GPU","duty_pct":{duty},"rpm":{rpm}}}],
-                 "cpu_temp_c":{cpu},"gpu_temp_c":40,"ceiling_c":100,
-                 "daemon":true,"age_s":1,"stale":false}}"#
-        ))
-        .expect("snapshot parses")
-    }
-
-    #[test]
-    fn the_ring_keeps_only_the_last_window() {
-        let mut history = History::new();
-        for i in 0..History::CAP + 10 {
-            history.record(&snapshot(50, 1000 + i as u32, 50));
-        }
-        assert_eq!(history.len(), History::CAP);
-        // Oldest first: the ring dropped the first ten readings.
-        assert_eq!(history.rpm(0).first().copied(), Some((1000 + 10) as f32));
-        assert_eq!(
-            history.rpm(0).last().copied(),
-            Some((1000 + History::CAP + 9) as f32)
-        );
-    }
-
-    #[test]
-    fn every_fan_gets_its_own_series() {
-        let mut history = History::new();
-        history.record(&snapshot(30, 1200, 45));
-        history.record(&snapshot(80, 4800, 61));
-        assert_eq!(history.rpm(0), vec![1200., 4800.]);
-        assert_eq!(history.temp(0), vec![45., 61.]);
-        assert_eq!(history.temp(1), vec![40., 40.]);
-    }
+    Some(profile)
 }
 
 // ---------------------------------------------------------------------------
@@ -252,7 +205,7 @@ pub struct Panel {
     // hex + profile entries
     pub hex_edit: TextEdit,
     pub profile_name: TextEdit,
-    pub profiles: Vec<String>,
+    pub profiles: Vec<Profile>,
 
     // fans
     pub fan: Option<RawFanStatus>,
@@ -272,6 +225,13 @@ pub struct Panel {
 
     last_kbd_poll: f64,
     last_fan_poll: f64,
+    /// Live app handle so CLI work can run on task threads instead of
+    /// blocking the UI thread (pkexec prompts included). `None` in
+    /// headless tests, where actions fall back to running inline.
+    pub handle: Option<AppHandle<Panel>>,
+    fan_poll_inflight: bool,
+    fan_poll_seq: u64,
+    action_seq: u64,
 }
 
 /// Clamp a proposed curve point so the result still passes `curve_problem`.
@@ -299,6 +259,12 @@ fn fan_read_cached() -> Result<RawFanStatus, String> {
     serde_json::from_str(&out).map_err(|e| format!("could not parse `g5fan status --json`: {e}"))
 }
 
+/// Shared slot carrying a run_action completion closure between the UI
+/// thread, the task thread and the spawn-failure fallback.
+type DoneSlot = std::sync::Arc<
+    std::sync::Mutex<Option<Box<dyn Fn(&mut Panel, Result<String, String>) + Send>>>,
+>;
+
 impl Panel {
     /// Initial state. Both reads are plain file/process access, done once
     /// synchronously so the sliders seed with the real values.
@@ -311,7 +277,9 @@ impl Panel {
         // Seed the trend from the snapshot, so the first frame already has
         // something to draw rather than a flat line that fills in later.
         let mut history = History::new();
-        if let Ok(snapshot) = fan.as_ref() {
+        if let Ok(snapshot) = fan.as_ref()
+            && !snapshot.stale
+        {
             history.record(snapshot);
         }
 
@@ -357,79 +325,190 @@ impl Panel {
             err: None,
             last_kbd_poll: f64::MIN / 2.,
             last_fan_poll: f64::MIN / 2.,
+            handle: None,
+            fan_poll_inflight: false,
+            fan_poll_seq: 0,
+            action_seq: 0,
         }
     }
 
     /// The runtime calls this every frame with seconds since start (virtual
-    /// when headless). Re-read the hardware on a slow cadence; true when
-    /// something changed, so the view re-runs.
+    /// when headless). Re-read the keyboard every second (plain file reads)
+    /// and refresh the fan snapshot every three seconds. The fan refresh
+    /// spawns CLIs (including a python process), so it runs on a task
+    /// thread and applies its result through the app handle; nothing here
+    /// blocks a frame on a process wait any more.
     pub fn poll(s: &mut Panel, t: f64, _tx: &mut Tx) -> bool {
         let mut changed = false;
         if t - s.last_kbd_poll >= 1.0 {
             s.last_kbd_poll = t;
-            let kbd = kbd::current_state();
-            // Keep slider positions the user is not touching in sync with the
-            // hardware (effects animate it underneath us).
-            s.kbd = kbd;
+            s.kbd = kbd::current_state();
             changed = true;
         }
         if t - s.last_fan_poll >= 3.0 {
             s.last_fan_poll = t;
-            match fan_read_cached() {
-                Ok(status) => {
-                    s.history.record(&status);
-                    s.fan = Some(status);
-                    s.fan_error = None;
-                }
-                Err(e) => {
-                    // The daemon publishes nothing while stopped; the Fans view
-                    // says so instead of showing a stale reading as live.
-                    s.fan_error = Some(e);
-                }
-            }
-            s.watchdog = Some(backend::fan_watchdog_active());
-            s.refresh_profiles();
-            changed = true;
+            s.spawn_fan_refresh();
         }
         changed
     }
 
-    fn kbd_action(&mut self, args: &[&str]) {
-        match backend::run_cli(args) {
-            Ok(_) => {
-                self.err = None;
-                self.kbd = kbd::current_state();
-                self.brightness = self.kbd.brightness as f32;
-                self.red = self.kbd.red as f32;
-                self.green = self.kbd.green as f32;
-                self.blue = self.kbd.blue as f32;
+    /// Read everything the fan refresh needs. Called on a task thread in
+    /// the app, inline only when there is no handle (headless tests).
+    fn read_fan_snapshot() -> (Result<RawFanStatus, String>, Option<bool>, Vec<Profile>) {
+        let status = fan_read_cached();
+        let watchdog = Some(backend::fan_watchdog_active());
+        let profiles = backend::run_cli(&["profile", "list"])
+            .map(|out| out.lines().filter_map(parse_profile_line).collect())
+            .unwrap_or_default();
+        (status, watchdog, profiles)
+    }
+
+    fn apply_fan_snapshot(
+        &mut self,
+        status: Result<RawFanStatus, String>,
+        watchdog: Option<bool>,
+        profiles: Vec<Profile>,
+    ) {
+        match status {
+            Ok(status) => {
+                // A stale snapshot is a fossil, not a reading: keep it out
+                // of the history series and let the view label it as such.
+                if !status.stale {
+                    self.history.record(&status);
+                }
+                self.fan = Some(status);
+                self.fan_error = None;
             }
-            Err(e) => self.err = Some(e),
+            Err(e) => {
+                // Refresh failed (daemon stopped, CLI missing): keep the
+                // last reading labelled with the error in the Fans view
+                // instead of presenting it as live.
+                self.fan_error = Some(e);
+            }
+        }
+        self.watchdog = watchdog;
+        self.profiles = profiles;
+    }
+
+    /// Kick the fan/profile refresh off the UI thread when a handle is
+    /// available; run it inline otherwise (headless tests). One refresh
+    /// at a time, sequenced so a slow older result cannot overwrite a
+    /// newer one.
+    pub fn spawn_fan_refresh(&mut self) {
+        let Some(handle) = self.handle.clone() else {
+            let (status, watchdog, profiles) = Self::read_fan_snapshot();
+            self.apply_fan_snapshot(status, watchdog, profiles);
+            return;
+        };
+        if self.fan_poll_inflight {
+            return;
+        }
+        self.fan_poll_inflight = true;
+        self.fan_poll_seq = self.fan_poll_seq.wrapping_add(1);
+        let seq = self.fan_poll_seq;
+        let spawned = rune::task::spawn("fan refresh", move || {
+            let (status, watchdog, profiles) = Self::read_fan_snapshot();
+            handle.update_if(move |s: &mut Panel, _tx: &mut Tx| {
+                if s.fan_poll_seq != seq {
+                    return false;
+                }
+                s.fan_poll_inflight = false;
+                s.apply_fan_snapshot(status, watchdog, profiles);
+                true
+            });
+        });
+        if spawned.is_err() {
+            self.fan_poll_inflight = false;
+            let (status, watchdog, profiles) = Self::read_fan_snapshot();
+            self.apply_fan_snapshot(status, watchdog, profiles);
         }
     }
 
-    fn fan_action(&mut self, args: &[&str]) {
-        match backend::run_fan_cli(args) {
-            Ok(_) => {
-                self.err = None;
-                self.last_fan_poll = f64::MIN / 2.;
-            }
-            Err(e) => self.err = Some(e),
+    /// Run a CLI action off the UI thread (pkexec for fan writes can wait
+    /// seconds at a prompt) and apply `done` when it finishes. Without a
+    /// handle — headless tests — the action runs inline and `done` applies
+    /// immediately, so the logic is the same code path either way.
+    fn exec_cli(args: &[String], fan: bool) -> Result<String, String> {
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        if fan {
+            backend::run_fan_cli(&refs)
+        } else {
+            backend::run_cli(&refs)
         }
+    }
+
+    fn run_action(
+        &mut self,
+        args: Vec<String>,
+        fan: bool,
+        done: impl Fn(&mut Panel, Result<String, String>) + Send + 'static,
+    ) {
+        self.action_seq = self.action_seq.wrapping_add(1);
+        let seq = self.action_seq;
+        let Some(handle) = self.handle.clone() else {
+            let result = Self::exec_cli(&args, fan);
+            done(self, result);
+            return;
+        };
+        // The done closure must survive both moves (into the task, and
+        // back out if spawning fails), so it travels in a shared slot.
+        let done_slot: DoneSlot = std::sync::Arc::new(std::sync::Mutex::new(Some(Box::new(done))));
+        let task_done = done_slot.clone();
+        let task_args = args.clone();
+        let spawned = rune::task::spawn("cli action", move || {
+            let result = Self::exec_cli(&task_args, fan);
+            handle.update_if(move |s: &mut Panel, _tx: &mut Tx| {
+                if s.action_seq != seq {
+                    return false;
+                }
+                if let Some(d) = task_done.lock().ok().and_then(|mut slot| slot.take()) {
+                    d(s, result);
+                }
+                true
+            });
+        });
+        if spawned.is_err() {
+            let result = Self::exec_cli(&args, fan);
+            if let Some(d) = done_slot.lock().ok().and_then(|mut slot| slot.take()) {
+                d(self, result);
+            }
+        }
+    }
+
+    fn reload_kbd(&mut self) {
+        self.kbd = kbd::current_state();
+        self.brightness = self.kbd.brightness as f32;
+        self.red = self.kbd.red as f32;
+        self.green = self.kbd.green as f32;
+        self.blue = self.kbd.blue as f32;
+    }
+
+    fn kbd_action(&mut self, args: &[&str]) {
+        let owned: Vec<String> = args.iter().map(|a| (*a).to_string()).collect();
+        self.run_action(owned, false, |s, result| match result {
+            Ok(_) => {
+                s.err = None;
+                s.reload_kbd();
+            }
+            Err(e) => s.err = Some(e),
+        });
+    }
+
+    fn fan_action(&mut self, args: &[&str]) {
+        let owned: Vec<String> = args.iter().map(|a| (*a).to_string()).collect();
+        self.run_action(owned, true, |s, result| match result {
+            Ok(_) => {
+                s.err = None;
+                s.spawn_fan_refresh();
+            }
+            Err(e) => s.err = Some(e),
+        });
     }
 
     pub fn refresh_now(&mut self) {
         self.kbd = kbd::current_state();
-        match fan_read_cached() {
-            Ok(status) => {
-                self.history.record(&status);
-                self.fan = Some(status);
-                self.fan_error = None;
-            }
-            Err(e) => self.fan_error = Some(e),
-        }
-        self.refresh_profiles();
         self.err = None;
+        self.spawn_fan_refresh();
     }
 
     pub fn set_brightness_live(&mut self, v: f32) {
@@ -511,31 +590,33 @@ impl Panel {
                 "--bg".into(),
             ]
         };
-        let owned: Vec<String> = args;
-        let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
-        match backend::run_cli(&refs) {
+        self.run_action(args, false, move |s, result| match result {
             Ok(_) => {
-                self.err = None;
-                self.effect_mode = Some(mode);
+                s.err = None;
+                s.effect_mode = Some(mode);
             }
-            Err(e) => self.err = Some(e),
-        }
+            Err(e) => s.err = Some(e),
+        });
     }
 
     pub fn stop_effect(&mut self) {
-        match backend::run_cli(&["effect", "stop"]) {
-            Ok(_) => {
-                self.err = None;
-                self.effect_mode = None;
-                self.kbd = kbd::current_state();
-            }
-            Err(e) => self.err = Some(e),
-        }
+        self.run_action(
+            vec!["effect".into(), "stop".into()],
+            false,
+            |s, result| match result {
+                Ok(_) => {
+                    s.err = None;
+                    s.effect_mode = None;
+                    s.reload_kbd();
+                }
+                Err(e) => s.err = Some(e),
+            },
+        );
     }
 
     pub fn refresh_profiles(&mut self) {
         self.profiles = backend::run_cli(&["profile", "list"])
-            .map(|out| out.lines().map(str::to_string).collect())
+            .map(|out| out.lines().filter_map(parse_profile_line).collect())
             .unwrap_or_default();
     }
 
@@ -545,28 +626,37 @@ impl Panel {
             self.err = Some("name the profile first".into());
             return;
         }
-        match backend::run_cli(&["profile", "save", &name]) {
-            Ok(_) => {
-                self.err = None;
-                self.profile_name = TextEdit::new("");
-                self.refresh_profiles();
-            }
-            Err(e) => self.err = Some(e),
-        }
+        self.run_action(
+            vec!["profile".into(), "save".into(), name],
+            false,
+            |s, result| match result {
+                Ok(_) => {
+                    s.err = None;
+                    s.profile_name = TextEdit::new("");
+                    s.spawn_fan_refresh();
+                }
+                Err(e) => s.err = Some(e),
+            },
+        );
     }
 
+    /// `name` is the profile's name field only — never the whole TSV line.
     pub fn apply_profile(&mut self, name: &str) {
-        self.kbd_action(&["profile", name]);
+        self.kbd_action(&["profile", "apply", name]);
     }
 
     pub fn delete_profile(&mut self, name: &str) {
-        match backend::run_cli(&["profile", "delete", name]) {
-            Ok(_) => {
-                self.err = None;
-                self.refresh_profiles();
-            }
-            Err(e) => self.err = Some(e),
-        }
+        self.run_action(
+            vec!["profile".into(), "delete".into(), name.to_string()],
+            false,
+            |s, result| match result {
+                Ok(_) => {
+                    s.err = None;
+                    s.spawn_fan_refresh();
+                }
+                Err(e) => s.err = Some(e),
+            },
+        );
     }
 
     pub fn set_fan_mode(&mut self, mode: FanMode) {
@@ -590,21 +680,16 @@ impl Panel {
             self.err = Some(problem);
             return;
         }
-        let set: Vec<String> = points
-            .iter()
-            .map(|p| format!("{}:{}", p[0], p[1]))
-            .collect();
-        let set_refs: Vec<&str> = set.iter().map(String::as_str).collect();
-        let mut args = vec!["curve", "set"];
-        args.extend(set_refs);
-        match backend::run_fan_cli(&args) {
+        let mut args = vec!["curve".to_string(), "set".to_string()];
+        args.extend(points.iter().map(|p| format!("{}:{}", p[0], p[1])));
+        self.run_action(args, true, |s, result| match result {
             Ok(_) => {
-                self.err = None;
-                self.curve_dirty = false;
-                self.fan_action(&["custom"]);
+                s.err = None;
+                s.curve_dirty = false;
+                s.fan_action(&["custom"]);
             }
-            Err(e) => self.err = Some(e),
-        }
+            Err(e) => s.err = Some(e),
+        });
     }
 
     pub fn current_fan_mode(&self) -> Option<FanMode> {
@@ -772,4 +857,106 @@ pub fn view(s: &Panel, cx: &mut Cx<Panel>) -> El {
         });
 
     rune_kit::root(body, overlays)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A panel is expensive to build in a unit test (it reads the hardware), so
+    /// the clamping is tested as the free function it is.
+    use super::clamp_curve_point as clamp;
+
+    #[test]
+    fn a_point_cannot_be_dragged_past_its_neighbours() {
+        let curve = [[50, 25], [65, 40], [75, 60], [85, 80], [95, 100]];
+        // Dragging the middle point far to the left stops one degree above its
+        // predecessor; the same drag upward stops at the duty of the point to
+        // its right, because duty may not fall as the curve heats — the two
+        // bounds belong to the same drag, not to two different ones.
+        assert_eq!(clamp(&curve, 2, 10., 90.), [66, 80]);
+        // And the other way: one degree below its successor's temperature, no
+        // lower than its predecessor's duty.
+        assert_eq!(clamp(&curve, 2, 200., 10.), [84, 40]);
+    }
+
+    #[test]
+    fn duty_never_falls_as_the_curve_heats() {
+        let curve = [[50, 25], [65, 40], [75, 60], [85, 80], [95, 100]];
+        // Pulling the last point's duty down stops at its predecessor's.
+        assert_eq!(clamp(&curve, 4, 95., 0.), [95, 80]);
+        // The first point has no predecessor, so only the absolute bounds apply.
+        assert_eq!(clamp(&curve, 0, -50., -50.), [20, 0]);
+        assert_eq!(clamp(&curve, 4, 500., 500.), [110, 100]);
+    }
+
+    #[test]
+    fn every_clamped_point_survives_the_validators() {
+        let mut curve = [[50, 25], [65, 40], [75, 60], [85, 80], [95, 100]];
+        // Drag each point hard in each direction: whatever the pointer does, the
+        // curve the CLI would be handed has to stay legal.
+        for i in 0..curve.len() {
+            for (temp, duty) in [(0., 0.), (200., 100.), (10., 90.), (200., 0.)] {
+                curve[i] = clamp(&curve, i, temp, duty);
+                assert_eq!(
+                    crate::backend::fan::curve_problem(&curve),
+                    None,
+                    "point {i} dragged to {temp}/{duty} broke the curve"
+                );
+            }
+        }
+    }
+
+    fn snapshot(duty: u8, rpm: u32, cpu: i32) -> RawFanStatus {
+        serde_json::from_str(&format!(
+            r#"{{"mode":"auto","backend":"ec","driver":true,"manual_duty":null,
+                 "curve":null,"custom_curve":[],"presets":{{}},
+                 "fans":[{{"label":"CPU","duty_pct":{duty},"rpm":{rpm}}},
+                         {{"label":"GPU","duty_pct":{duty},"rpm":{rpm}}}],
+                 "cpu_temp_c":{cpu},"gpu_temp_c":40,"ceiling_c":100,
+                 "daemon":true,"age_s":1,"stale":false}}"#
+        ))
+        .expect("snapshot parses")
+    }
+
+    #[test]
+    fn the_ring_keeps_only_the_last_window() {
+        let mut history = History::new();
+        for i in 0..History::CAP + 10 {
+            history.record(&snapshot(50, 1000 + i as u32, 50));
+        }
+        assert_eq!(history.len(), History::CAP);
+        // Oldest first: the ring dropped the first ten readings.
+        assert_eq!(history.rpm(0).first().copied(), Some((1000 + 10) as f32));
+        assert_eq!(
+            history.rpm(0).last().copied(),
+            Some((1000 + History::CAP + 9) as f32)
+        );
+    }
+
+    #[test]
+    fn every_fan_gets_its_own_series() {
+        let mut history = History::new();
+        history.record(&snapshot(30, 1200, 45));
+        history.record(&snapshot(80, 4800, 61));
+        assert_eq!(history.rpm(0), vec![1200., 4800.]);
+        assert_eq!(history.temp(0), vec![45., 61.]);
+        assert_eq!(history.temp(1), vec![40., 40.]);
+    }
+
+    #[test]
+    fn profile_lines_parse_as_tsv_keeping_spaces_in_names() {
+        // `g5kbd profile list` prints name<TAB>hex<TAB>brightness<TAB>on|off.
+        // The name is field one only; apply/delete must send just that.
+        let p = parse_profile_line("my profile\tff0066\t80\toff").expect("tsv line");
+        assert_eq!(p.name, "my profile");
+        assert_eq!(p.hex, "ff0066");
+        assert_eq!(p.brightness, "80");
+        assert_eq!(p.on, Some(false));
+        let p = parse_profile_line("test\tffffff\t100\ton").expect("tsv line");
+        assert_eq!(p.name, "test");
+        assert_eq!(p.on, Some(true));
+        assert_eq!(parse_profile_line(""), None);
+        assert_eq!(parse_profile_line("\tffffff"), None);
+    }
 }

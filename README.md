@@ -5,7 +5,7 @@ Colour / brightness / effects for the single-zone RGB keyboard of the
 
 ```
 ┌──────────────────────────────────────────────────────────┐
-│ Panel g5kbd-gui  (native GPUI: one Rust binary, no root)│
+│ Panel g5kbd-gui  (native Rune: one Rust binary, no root)│
 ├──────────────────────────────────────────────────────────┤
 │ CLI  g5kbd  (Python — keyboard; no GUI needed)           │
 │ CLI  g5fan  (Python — fans, profiles, thermal watchdog)  │
@@ -55,7 +55,7 @@ What it installs:
 | `/etc/udev/rules.d/99-g5kbd.rules` | let the `wheel` group write the LED — no root needed |
 | `/usr/bin/g5kbd` | CLI (falls back to the raw-EC path when the module isn't loaded) |
 | `/usr/bin/g5fan` | fan CLI: modes, duty, curves, profiles, daemon, diagnostics |
-| `/usr/bin/g5kbd-gui` | native GPUI panel (skipped if `cargo` is missing) |
+| `/usr/bin/g5kbd-gui` | native Rune panel (skipped if `cargo` is missing) |
 | `/usr/lib/systemd/system/g5kbd.service` + `system-sleep/g5kbd` | restore the saved colour at boot and after suspend |
 | `/usr/lib/systemd/system/g5fan-watchdog.service` | fan daemon: drives the duty curves and hands the fans back to the firmware if the CPU gets too hot (skip with `--no-fan`) |
 | `/usr/share/polkit-1/actions/dev.g5kbd.fan.policy` | lets the GUI change the fans after an auth prompt |
@@ -376,7 +376,7 @@ crates/core/                the truth both halves link: curve maths, unit
                             conversions, EC register map, state schema
 src/g5kbd.py                the CLI (LED-node or EC backend, effects engine)
 src/g5fan.py                fan CLI: modes, curve, telemetry, profiles, watchdog
-gui/                        native GPUI panel (one Rust binary)
+gui/                        native Rune panel (one Rust binary)
 gui/src/views.rs            the four views: Home, Lighting, Profiles, Fans
 kernel/g5kbd.c              ACPI driver: CLV0001 -> rgb:kbd + fan control
 kernel/Makefile, dkms.conf  build + DKMS packaging

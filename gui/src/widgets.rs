@@ -528,12 +528,38 @@ pub fn curve_graph(s: &Panel, w: f32, h: f32) -> El {
             el().key(format!("point{i}"))
                 .role("slider")
                 .label(format!(
-                    "Curve point {}: {} °C, {} %",
+                    "Curve point {}: {} °C, {} %. Arrow keys edit temperature and duty, or drag.",
                     i + 1,
                     s.curve[i][0],
                     s.curve[i][1]
                 ))
                 .focusable(true)
+                // Keyboard path onto the same clamped values the drag uses
+                // (GPUI kept five slider pairs below the graph for this;
+                // arrow keys on the focused point are the Rune equivalent
+                // and cost no vertical space). Shift steps by 5.
+                .on_key(move |s: &mut Panel, ev: &rune::KeyEvent, _tx: &mut Tx| {
+                    let step = if ev.mods.shift { 5. } else { 1. };
+                    let cur = s.curve[i];
+                    let next = match ev.key {
+                        rune::Key::Right => {
+                            clamp_curve_point(&s.curve, i, cur[0] as f32 + step, cur[1] as f32)
+                        }
+                        rune::Key::Left => {
+                            clamp_curve_point(&s.curve, i, cur[0] as f32 - step, cur[1] as f32)
+                        }
+                        rune::Key::Up => {
+                            clamp_curve_point(&s.curve, i, cur[0] as f32, cur[1] as f32 + step)
+                        }
+                        rune::Key::Down => {
+                            clamp_curve_point(&s.curve, i, cur[0] as f32, cur[1] as f32 - step)
+                        }
+                        _ => return false,
+                    };
+                    s.curve[i] = next;
+                    s.curve_dirty = true;
+                    true
+                })
                 .size(16., 16.)
                 .absolute(px - 8., py - 8.)
                 .radius(8.)

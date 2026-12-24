@@ -113,6 +113,10 @@ def main() -> int:
     listed = source_array(pkgbuild)
     expected = shipped_files()
 
+    # makepkg rename syntax ("flat-name::path/in/tree"): the tree path is
+    # what must exist and ship, the flat name is only how makepkg stages it.
+    listed = [e.split("::", 1)[1] if "::" in e else e for e in listed]
+
     problems = []
     for entry in listed:
         if not (ROOT / entry).is_file():

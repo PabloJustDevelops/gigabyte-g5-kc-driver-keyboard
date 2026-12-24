@@ -267,9 +267,17 @@ pub fn lighting(s: &Panel, cx: &mut Cx<Panel>) -> El {
                     ),
                 ];
                 let bp = crate::layout::Breakpoint::of(cx.window_size().0);
-                if bp == crate::layout::Breakpoint::Compact {
-                    // Narrow: stacked, keyboard first (unchanged order).
-                    let mut v = vec![preview];
+                if bp != crate::layout::Breakpoint::Wide {
+                    // Below wide the preview (~577pt) plus the slider rows
+                    // (~400pt) do not fit side by side: at 800px the red
+                    // slider was measured clipped at x=944. Stack instead,
+                    // preview centred, controls full width below it.
+                    let centred = row()
+                        .key("kbd-preview-row")
+                        .w_full()
+                        .justify_center()
+                        .child(preview);
+                    let mut v = vec![centred];
                     v.extend(controls);
                     v
                 } else {
@@ -346,7 +354,14 @@ pub fn lighting(s: &Panel, cx: &mut Cx<Panel>) -> El {
                     |v| format!("{v:.0}"),
                     |s: &Panel| s.effect_speed,
                     |s: &mut Panel, v| s.effect_speed = v.clamp(1., 10.),
-                    |_| {},
+                    // GPUI reapplies the running effect on release
+                    // (0589e46 panel.rs): the speed only matters to the
+                    // host-driven effect once it is re-sent.
+                    |s: &mut Panel| {
+                        if let Some(m) = s.effect_mode {
+                            s.start_effect(m);
+                        }
+                    },
                 ),
             ],
         ))
@@ -400,42 +415,41 @@ pub fn profiles(s: &Panel, _cx: &mut Cx<Panel>) -> El {
             "No saved profiles yet — name the current colour above.",
         ));
     }
-    for name in &s.profiles {
-        let apply = name.clone();
-        let delete = name.clone();
-        // `g5kbd profile list` prints "<name> <rrggbb> <pct> <on|off>" as one
-        // line. Render the fields as fields — name, colour chip + hex,
-        // brightness, state — instead of one mono string.
+    for profile in &s.profiles {
+        let apply = profile.name.clone();
+        let delete = profile.name.clone();
+        // Fields come from the one TSV parse in panel::parse_profile_line;
+        // the name may contain spaces and is passed back to the CLI alone.
         let mut fields = row()
-            .key(format!("profile-fields-{name}"))
+            .key(format!("profile-fields-{}", profile.name))
             .gap(12.)
-            .center_y();
-        let mut parts = name.split_whitespace();
-        let pname = parts.next().unwrap_or("");
-        fields = fields.child(widgets::mono(pname.to_string(), theme::text()));
-        for tok in parts {
-            if tok.len() == 6 && tok.chars().all(|c| c.is_ascii_hexdigit()) {
-                if let Some((r, g, b)) = theme::parse_hex(tok) {
-                    fields = fields
-                        .child(
-                            el().key("profile-swatch")
-                                .size(12., 12.)
-                                .radius(3.)
-                                .fill(theme::glow(r, g, b))
-                                .border(1., theme::line_strong())
-                                .a11y_hidden(),
-                        )
-                        .child(widgets::mono(format!("#{tok}"), theme::text()));
-                }
-            } else if tok == "on" || tok == "off" {
-                fields = fields.child(widgets::meta(tok.to_string()));
+            .center_y()
+            .child(widgets::mono(profile.name.clone(), theme::text()));
+        if let Some((r, g, b)) = theme::parse_hex(&profile.hex) {
+            fields = fields
+                .child(
+                    el().key("profile-swatch")
+                        .size(12., 12.)
+                        .radius(3.)
+                        .fill(theme::glow(r, g, b))
+                        .border(1., theme::line_strong())
+                        .a11y_hidden(),
+                )
+                .child(widgets::mono(format!("#{}", profile.hex), theme::text()));
+        }
+        if !profile.brightness.is_empty() {
+            fields = fields.child(widgets::mono(profile.brightness.clone(), theme::muted()));
+        }
+        if let Some(on) = profile.on {
+            fields = fields.child(widgets::meta(if on {
+                "on".to_string()
             } else {
-                fields = fields.child(widgets::mono(tok.to_string(), theme::muted()));
-            }
+                "off".to_string()
+            }));
         }
         children.push(
             row()
-                .key(format!("profile-{name}"))
+                .key(format!("profile-{}", profile.name))
                 .gap(8.)
                 .center_y()
                 .justify_between()
@@ -549,6 +563,29 @@ pub fn fans(s: &Panel, cx: &mut Cx<Panel>) -> El {
     );
 
     let mut gauges: Vec<El> = Vec::new();
+    if fan.stale {
+        gauges.push(
+            row()
+                .key("stale-banner")
+                .gap(8.)
+                .center_y()
+                .child(el().key("stale-dot").size(8., 8.).radius(4.).fill(theme::warn()).a11y_hidden())
+                .child(widgets::body(format!(
+                    "stale reading — the daemon last wrote this {:.0}s ago; gauges below are not live",
+                    fan.age_s
+                ))),
+        );
+    }
+    if let Some(e) = &s.fan_error {
+        gauges.push(widgets::meta(format!(
+            "refresh failed: {e} — showing the last reading"
+        )));
+    }
+    gauges.push(widgets::meta(format!(
+        "daemon: {} · snapshot {:.0}s old",
+        if fan.daemon { "running" } else { "stopped" },
+        fan.age_s
+    )));
     for (i, f) in fan.fans.iter().enumerate() {
         gauges.push(widgets::fan_gauge(
             &f.label,
@@ -602,7 +639,9 @@ pub fn fans(s: &Panel, cx: &mut Cx<Panel>) -> El {
     let (win_w, win_h) = cx.window_size();
     let bp = crate::layout::Breakpoint::of(win_w);
     let content_w = (win_w - 2. * bp.gutter() - 24.).max(320.);
-    let parallel = win_h < 950.;
+    // Side by side only when both cards genuinely fit: at 720px wide the
+    // two half cards (and the curve inside) overflowed the window edge.
+    let parallel = win_h < 950. && win_w >= 1000.;
     let (graph_w, graph_h) = if parallel {
         (((content_w - 12.) / 2. - 24.).max(300.), 150.)
     } else {
