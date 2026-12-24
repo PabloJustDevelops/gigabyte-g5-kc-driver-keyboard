@@ -157,14 +157,15 @@ Method: `sudo ./probe-fan.sh` walks the modes by ear; a programmed load
   installed)". That deserves a real, clickable "authenticate" affordance.
 * **A tray/indicator applet** showing mode + temperature, since the panel is
   not always open.
-* **The GPUI panel has never been through a visual test on real glass.** The
-  port from the Tauri/webview build to native GPUI removed the browser and the
-  Node toolchain, and the snapshot harness now renders every view, drags a
-  curve point and checks the fade as pixels — but that is still an offscreen
-  renderer: nobody has clicked through the window on a real screen. Everything
-  below the panel (CLIs, daemon, driver) is exercised on hardware as before.
+* **The panel has never been through a visual test on real glass.** The
+  port from the Tauri/webview build to native (first GPUI, now Rune) removed
+  the browser and the Node toolchain, and the snapshot harness renders every
+  view headless (Rune's `--snap` PNGs) and drags a curve point through the
+  real gesture — but that is still an offscreen renderer: nobody has clicked
+  through the window on a real screen. Everything below the panel (CLIs,
+  daemon, driver) is exercised on hardware as before.
 * **Curve editing is fixed at five points.** `g5fan curve set` takes 2..5 and
-  the old web panel could add and remove points; the GPUI editor always shows
+  the old web panel could add and remove points; the Rune editor always shows
   five. The CLI remains the way to set a shorter curve.
 
 ### 8. Packaging and CI

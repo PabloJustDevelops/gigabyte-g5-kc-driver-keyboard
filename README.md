@@ -5,7 +5,7 @@ Colour / brightness / effects for the single-zone RGB keyboard of the
 
 ```
 ┌──────────────────────────────────────────────────────────┐
-│ Panel g5kbd-gui  (native GPUI: one Rust binary, no root)│
+│ Panel g5kbd-gui  (native Rune: one Rust binary, no root)│
 ├──────────────────────────────────────────────────────────┤
 │ CLI  g5kbd  (Python — keyboard; no GUI needed)           │
 │ CLI  g5fan  (Python — fans, profiles, thermal watchdog)  │
@@ -55,7 +55,7 @@ What it installs:
 | `/etc/udev/rules.d/99-g5kbd.rules` | let the `wheel` group write the LED — no root needed |
 | `/usr/bin/g5kbd` | CLI (falls back to the raw-EC path when the module isn't loaded) |
 | `/usr/bin/g5fan` | fan CLI: modes, duty, curves, profiles, daemon, diagnostics |
-| `/usr/bin/g5kbd-gui` | native GPUI panel (skipped if `cargo` is missing) |
+| `/usr/bin/g5kbd-gui` | native Rune panel (skipped if `cargo` is missing) |
 | `/usr/lib/systemd/system/g5kbd.service` + `system-sleep/g5kbd` | restore the saved colour at boot and after suspend |
 | `/usr/lib/systemd/system/g5fan-watchdog.service` | fan daemon: drives the duty curves and hands the fans back to the firmware if the CPU gets too hot (skip with `--no-fan`) |
 | `/usr/share/polkit-1/actions/dev.g5kbd.fan.policy` | lets the GUI change the fans after an auth prompt |
@@ -73,25 +73,27 @@ g5kbd-gui
 ```
 
 A dark control panel with a live keyboard preview that glows in the current
-colour, colour presets + a native picker + RGB sliders + hex entry,
-brightness/power, saved colour profiles, and the breathe/cycle effects with
-speed. The **Fans** page has the five fan modes, live per-fan duty and RPM
-gauges, CPU/GPU temperature gauges, a manual-duty slider and a five-point
-curve editor. Built with **[GPUI](https://gpui.rs)** (Zed's GPU-accelerated UI
-framework) and the `gpui-component` widget set: it ships as one Rust binary,
-with no web view and no Node toolchain. Every change goes through the
-`g5kbd`/`g5fan` CLIs, so the panel never touches the hardware itself. The
-keyboard needs no privileges (the udev rule grants the LED node to the `wheel`
-group), and neither does *looking* at the fans — the panel draws the reading
-the fan daemon last published, so polling it never raises a password dialog.
-Only fan **changes** authenticate, through polkit, because the EC is
-root-only.
+colour, colour presets + hex entry + RGB sliders, brightness/power, saved
+colour profiles, and the breathe/cycle effects with speed. The **Fans** page
+has the five fan modes, live per-fan duty and RPM gauges, CPU/GPU temperature
+gauges, a manual-duty slider and a five-point draggable curve editor. Built
+with **[Rune](https://github.com/anomalyco/rune)** (a GPU-accelerated native UI
+framework) and its `rune-kit` component set (`Button`, `Switch`, `TextInput`,
+`SegmentedControl`): it ships as one Rust binary, with no web view and no
+Node toolchain. Rune is pre-release, so `gui/Cargo.toml` pins a rev of its
+`dev` branch. Every change goes through the `g5kbd`/`g5fan` CLIs, so the
+panel never touches the hardware itself. The keyboard needs no privileges (the
+udev rule grants the LED node to the `wheel` group), and neither does
+*looking* at the fans — the panel draws the reading the fan daemon last
+published, so polling it never raises a password dialog. Only fan **changes**
+authenticate, through polkit, because the EC is root-only.
 
 To hack on the panel alone (no driver needed): install the CLIs with
 `sudo ./install.sh --no-gui`, then `cargo run -p g5kbd-gui` from the repository
 root — the panel drives
-whatever `g5kbd`/`g5fan` are on `$PATH`. The first build compiles the GPUI tree
-and takes a few minutes; after that it is incremental.
+whatever `g5kbd`/`g5fan` are on `$PATH`. The first build compiles the Rune tree
+and takes a few minutes; after that it is incremental. Every view renders
+headless too: `cargo run -p g5kbd-gui -- --snap out.png --scene fans`.
 
 ## CLI
 
@@ -374,7 +376,7 @@ crates/core/                the truth both halves link: curve maths, unit
                             conversions, EC register map, state schema
 src/g5kbd.py                the CLI (LED-node or EC backend, effects engine)
 src/g5fan.py                fan CLI: modes, curve, telemetry, profiles, watchdog
-gui/                        native GPUI panel (one Rust binary)
+gui/                        native Rune panel (one Rust binary)
 gui/src/views.rs            the four views: Home, Lighting, Profiles, Fans
 kernel/g5kbd.c              ACPI driver: CLV0001 -> rgb:kbd + fan control
 kernel/Makefile, dkms.conf  build + DKMS packaging

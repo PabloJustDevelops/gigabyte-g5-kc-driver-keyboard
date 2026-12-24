@@ -65,7 +65,8 @@ if [ "$UNINSTALL" = 1 ]; then
         /usr/lib/systemd/system-sleep/g5kbd \
         /usr/share/applications/g5kbd-gui.desktop \
         /usr/share/icons/hicolor/32x32/apps/g5kbd.png \
-        /usr/share/icons/hicolor/128x128/apps/g5kbd.png
+        /usr/share/icons/hicolor/128x128/apps/g5kbd.png \
+        /usr/share/icons/hicolor/256x256/apps/g5kbd.png
   rm -rf /var/lib/g5kbd /var/lib/g5fan /usr/share/doc/g5kbd
   systemctl daemon-reload
   echo "==> Done. The keyboard goes back to its firmware default (blue) on"
@@ -182,7 +183,7 @@ if [ -d /sys/class/leds/rgb:kbd ]; then
 fi
 
 # ---------- 4. panel (GPUI: one Rust binary) ----------
-# No web frontend and no Node toolchain any more: gpui draws the window itself.
+# No web frontend and no Node toolchain any more: Rune draws the window itself.
 # The first build downloads and compiles the GPUI tree, which takes a few
 # minutes; afterwards it is incremental.
 if [ "$NO_GUI" = 0 ] && command -v cargo >/dev/null 2>&1; then
@@ -209,7 +210,7 @@ fi
 if [ -x /usr/bin/g5kbd-gui ]; then
   echo "==> Installing the desktop launcher"
   install -Dm644 "$GUI_DIR/g5kbd-gui.desktop" /usr/share/applications/g5kbd-gui.desktop
-  for s in 32x32 128x128; do
+  for s in 32x32 128x128 256x256; do
     [ -f "$GUI_DIR/icons/$s.png" ] && \
       install -Dm644 "$GUI_DIR/icons/$s.png" "/usr/share/icons/hicolor/$s/apps/g5kbd.png"
   done

@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="Gigabyte G5 keyboard and fan">
+  <title>g5kbd — Gigabyte G5 keyboard backlight and fan control</title>
+  <defs>
+    <linearGradient id="rgb" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#00cfff"/>
+      <stop offset="0.5" stop-color="#ff2d95"/>
+      <stop offset="1" stop-color="#3ddc84"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Dark squircle matching the Rune panel background (#0b0d10). -->
+  <rect x="3" y="3" width="122" height="122" rx="28" fill="#0b0d10" stroke="#272b33" stroke-width="3"/>
+
+  <!-- Keyboard body, front view. -->
+  <rect x="14" y="26" width="100" height="66" rx="10" fill="#14171c" stroke="#3a3f4a" stroke-width="3"/>
+
+  <!-- Chunky key grid: five columns so it still reads at 32 px. -->
+  <g fill="#3a465e">
+    <rect x="20" y="34" width="13" height="11" rx="2.5"/>
+    <rect x="37" y="34" width="13" height="11" rx="2.5"/>
+    <rect x="54" y="34" width="13" height="11" rx="2.5"/>
+    <rect x="71" y="34" width="13" height="11" rx="2.5"/>
+    <rect x="88" y="34" width="13" height="11" rx="2.5"/>
+
+    <rect x="20" y="49" width="13" height="11" rx="2.5"/>
+    <rect x="37" y="49" width="13" height="11" rx="2.5" fill="#00aaff"/>
+    <rect x="54" y="49" width="13" height="11" rx="2.5"/>
+    <rect x="71" y="49" width="13" height="11" rx="2.5" fill="#ff2d95"/>
+    <rect x="88" y="49" width="13" height="11" rx="2.5"/>
+
+    <rect x="20" y="64" width="13" height="11" rx="2.5"/>
+    <rect x="37" y="64" width="13" height="11" rx="2.5"/>
+    <rect x="54" y="64" width="47" height="11" rx="2.5"/>
+  </g>
+
+  <!-- RGB underglow strip spilling below the keyboard body. -->
+  <rect x="20" y="88" width="88" height="6" rx="3" fill="url(#rgb)" opacity="0.35"/>
+  <rect x="20" y="89" width="88" height="4" rx="2" fill="url(#rgb)"/>
+
+  <!-- Fan badge overlapping the lower-right corner. -->
+  <g>
+    <circle cx="99" cy="96" r="20" fill="#101318" stroke="#3a3f4a" stroke-width="3"/>
+    <g fill="#00aaff">
+      <path d="M99 96 C98 86 104 79 112 80 C112 89 107 95 99 96 Z"/>
+      <path d="M99 96 C108 99 112 107 107 113 C101 109 98 103 99 96 Z"/>
+      <path d="M99 96 C90 94 84 88 86 80 C94 83 99 89 99 96 Z"/>
+    </g>
+    <circle cx="99" cy="96" r="3.2" fill="#eceff4"/>
+  </g>
+</svg>

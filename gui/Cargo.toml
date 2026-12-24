@@ -1,12 +1,12 @@
 [package]
 name = "g5kbd-gui"
 version = "0.4.0"
-description = "Gigabyte G5 keyboard backlight & fan control panel, built with GPUI"
+description = "Gigabyte G5 keyboard backlight & fan control panel, built with Rune"
 edition = "2024"
 license = "MIT"
 
 # The panel lives in the library so `tests/snapshot.rs` can render the very
-# same views offscreen; the binary is only the window boilerplate.
+# same views headless; the binary is only the window boilerplate.
 [lib]
 name = "g5kbd_gui"
 path = "src/lib.rs"
@@ -15,30 +15,31 @@ path = "src/lib.rs"
 name = "g5kbd-gui"
 path = "src/main.rs"
 
+[features]
+# Agent tooling (`--snap`, `--tree`, `--script`, local inspector) is opt-in
+# for dev/CI snapshot evidence, not shipped by default:
+#   cargo build --release -p g5kbd-gui --features tooling
+# Without it a release binary parses no Rune flags from the command line
+# (upstream behaviour; debug builds get tooling from `devtools` anyway).
+tooling = ["rune/tooling"]
+
 [dependencies]
 # The shared truth: the fan curve, the unit conversions, the EC register map and
 # the state schema. The panel and the two CLIs link the same code instead of
 # keeping two copies of the curve maths in step by hand.
 g5core = { path = "../crates/core" }
-# One dependency for GPUI + the visual component library (gpui_kit::* IS gpui;
-# the component widgets live under gpui_kit::component). gpui-kit pins the
-# matching gpui-pre-* snapshot crates itself, so nothing else is needed here.
-gpui-kit = "0.8.0"
-# The bespoke controls (sidebar rows, fan-mode chips) are plain divs, so they
-# carry no role and a screen reader announces them as nothing: they take their
-# role from `gpui_kit::Role`, which is the accesskit version gpui itself compiles
-# against. Pinning accesskit here as well only works while both versions happen
-# to match — a bump on one side silently produced two `Role` types and broke the
-# build (dependabot #22).
+# Rune is pre-release and not on crates.io (the `rune` crate there is an
+# unrelated scripting language), so it is pinned to a rev of its `dev` branch,
+# which is fast-forward-only and never rewritten. Upstream has no tags or
+# releases as of 2026-12-24, so "latest" is the dev HEAD at that date:
+# fe9b5cfd5409a32d66958d3ecad4645197ae2c75 (2026-12-23T23:24:07Z, #11932),
+# verified via `gh api repos/anomalyco/rune/commits/dev` and `git ls-remote`.
+rune = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75" }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75" }
+rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 libc = "0.2"
 
-[dev-dependencies]
-# `gpui-kit/test-support` unlocks GPUI's headless app context, whose
-# `capture_screenshot` renders a frame to a texture without a display. Only
-# tests pull it in, so the shipped binary is unaffected.
-gpui-kit = { version = "0.8.0", features = ["test-support"] }
-image = { version = "0.25", default-features = false, features = ["png"] }
 # The release profile lives in the workspace root manifest: a profile in a
-# member is ignored by cargo.
+# member is ignored.
