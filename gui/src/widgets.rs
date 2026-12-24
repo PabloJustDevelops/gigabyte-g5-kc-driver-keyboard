@@ -213,6 +213,25 @@ pub fn bar(label_text: &str, display: String, frac: f32, fill: Color) -> El {
 /// Rows are left-aligned on a 30 pt unit with a 5 pt gutter, like the real
 /// board; the right edge goes ragged by a few points where wide keys land,
 /// exactly as on hardware.
+/// Ink for key legends over the glow. The perceived brightness of the
+/// *rendered* cap is the glow colour at `alpha` over the dark cap, so the
+/// flip threshold scales with alpha: white at 100% (luminance 255) gets
+/// dark ink, saturated blue (luminance ~76) keeps white ink, unlit caps
+/// keep the muted ink. Both Home and Lighting call this same preview, so
+/// they cannot disagree — the earlier "white legends in Lighting" snapshot
+/// predated this fix and was simply never regenerated.
+fn legend_ink(red: u8, green: u8, blue: u8, alpha: f32) -> Color {
+    if alpha <= 0.02 {
+        return theme::faint();
+    }
+    let lum = (0.299 * f32::from(red) + 0.587 * f32::from(green) + 0.114 * f32::from(blue)) * alpha;
+    if lum > 150. {
+        theme::black()
+    } else {
+        theme::white()
+    }
+}
+
 pub fn keyboard_preview(red: u8, green: u8, blue: u8, brightness: f32, enabled: bool) -> El {
     let t = tok::theme(true);
     let glow = theme::glow(red, green, blue);
@@ -221,19 +240,11 @@ pub fn keyboard_preview(red: u8, green: u8, blue: u8, brightness: f32, enabled: 
     } else {
         0.
     };
-    let lit = alpha > 0.02;
     // Cap labels stay legible with or without the glow. Over a bright glow
     // (white at full brightness washed the legends out entirely in the
     // first snapshot pass) the ink flips dark; over a saturated or dim
     // glow and the bare cap it stays light/muted.
-    let lum = 0.299 * f32::from(red) + 0.587 * f32::from(green) + 0.114 * f32::from(blue);
-    let ink = if lit && lum * alpha > 150. {
-        theme::black()
-    } else if lit {
-        theme::white()
-    } else {
-        theme::faint()
-    };
+    let ink = legend_ink(red, green, blue, alpha);
     let cap = |key: &str, label: &str, w_units: f32, h: f32| {
         let w = w_units * 30.;
         let legend_style = rune::TextStyle::new(if h < 28. { 8.5 } else { 10.5 }, 600.);
@@ -385,37 +396,38 @@ pub fn keyboard_preview(red: u8, green: u8, blue: u8, brightness: f32, enabled: 
 // Curve graph — five draggable points over the live temperatures
 // ---------------------------------------------------------------------------
 
-const GRAPH_W: f32 = 460.;
-const GRAPH_H: f32 = 180.;
 const GRAPH_PAD: f32 = 10.;
 
-fn graph_x(temp: f32) -> f32 {
-    GRAPH_PAD + (temp.clamp(20., 110.) - 20.) / 90. * (GRAPH_W - 2. * GRAPH_PAD)
+fn graph_x(temp: f32, w: f32) -> f32 {
+    GRAPH_PAD + (temp.clamp(20., 110.) - 20.) / 90. * (w - 2. * GRAPH_PAD)
 }
 
-fn graph_y(duty: f32) -> f32 {
-    GRAPH_PAD + (1. - duty.clamp(0., 100.) / 100.) * (GRAPH_H - 2. * GRAPH_PAD)
+fn graph_y(duty: f32, h: f32) -> f32 {
+    GRAPH_PAD + (1. - duty.clamp(0., 100.) / 100.) * (h - 2. * GRAPH_PAD)
 }
 
 /// The curve as a graph of five draggable points, with the live CPU/GPU
 /// temperatures marked as vertical rules. Points drag with clamped motion
 /// (`clamp_curve_point`), so a drag can never propose an illegal curve.
-pub fn curve_graph(s: &Panel) -> El {
+pub fn curve_graph(s: &Panel, w: f32, h: f32) -> El {
     let mut g = el()
         .key("graph")
         .role("img")
         .label("Fan curve graph. Drag a point to reshape it.")
-        .size(GRAPH_W, GRAPH_H)
+        .size(w, h)
         .radius(8.)
         .fill(theme::field())
         .border(1., theme::line());
-    // Axis captions: temperatures down the left, duties up the right.
-    let axis = rune::TextStyle::new(8.5, 600.);
+    // Axis captions. Temperature is the X axis (20° left, 110° right, along
+    // the bottom); duty % is the Y axis (100% top, 0% bottom, at the left).
+    // Earlier the temperature labels sat at the left in vertical order,
+    // which read as if temperature were Y. Labels are 10.5pt here, not 8.5.
+    let axis = rune::TextStyle::new(10.5, 600.);
     for (caption, ax, ay) in [
-        ("110°", 2., 0.),
-        ("20°", 2., GRAPH_H - 11.),
-        ("100%", GRAPH_W - 30., 0.),
-        ("0%", GRAPH_W - 20., GRAPH_H - 11.),
+        ("100%", 2., 2.),
+        ("0%", 2., h - 30.),
+        ("20°", 2., h - 15.),
+        ("110°", w - 36., h - 15.),
     ] {
         g = g.child(
             el().key(format!("axis-{caption}"))
@@ -426,20 +438,20 @@ pub fn curve_graph(s: &Panel) -> El {
     }
     // Gridlines every 20 °C / 25 %.
     for temp in [20., 40., 60., 80., 100., 110.] {
-        let x = graph_x(temp);
+        let x = graph_x(temp, w);
         g = g.child(
             el().key(format!("grid-t{temp}"))
-                .size(1., GRAPH_H)
+                .size(1., h)
                 .absolute(x, 0.)
                 .fill(theme::line())
                 .a11y_hidden(),
         );
     }
     for duty in [0., 25., 50., 75., 100.] {
-        let y = graph_y(duty);
+        let y = graph_y(duty, h);
         g = g.child(
             el().key(format!("grid-d{duty}"))
-                .size(GRAPH_W, 1.)
+                .size(w, 1.)
                 .absolute(0., y)
                 .fill(theme::line())
                 .a11y_hidden(),
@@ -447,10 +459,13 @@ pub fn curve_graph(s: &Panel) -> El {
     }
     // Segments between neighbours, as thin rotated bars.
     for i in 0..s.curve.len().saturating_sub(1) {
-        let (x0, y0) = (graph_x(s.curve[i][0] as f32), graph_y(s.curve[i][1] as f32));
+        let (x0, y0) = (
+            graph_x(s.curve[i][0] as f32, w),
+            graph_y(s.curve[i][1] as f32, h),
+        );
         let (x1, y1) = (
-            graph_x(s.curve[i + 1][0] as f32),
-            graph_y(s.curve[i + 1][1] as f32),
+            graph_x(s.curve[i + 1][0] as f32, w),
+            graph_y(s.curve[i + 1][1] as f32, h),
         );
         let dx = x1 - x0;
         let dy = y1 - y0;
@@ -468,28 +483,47 @@ pub fn curve_graph(s: &Panel) -> El {
                 .a11y_hidden(),
         );
     }
-    // Live temperature rules.
-    for (i, temp) in [
-        s.fan.as_ref().and_then(|f| f.cpu_temp_c),
-        s.fan.as_ref().and_then(|f| f.gpu_temp_c),
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    // Live temperature rules, identified: CPU amber, GPU blue, each with a
+    // text label at the top of its rule so the two lines are not anonymous.
+    let axis = rune::TextStyle::new(10.5, 600.);
+    for (i, temp, name, color) in [
+        (
+            0,
+            s.fan.as_ref().and_then(|f| f.cpu_temp_c),
+            "CPU",
+            theme::warn(),
+        ),
+        (
+            1,
+            s.fan.as_ref().and_then(|f| f.gpu_temp_c),
+            "GPU",
+            theme::accent(),
+        ),
+    ] {
         if let Some(c) = temp {
-            let x = graph_x(c as f32);
+            let x = graph_x(c as f32, w);
             g = g.child(
                 el().key(format!("live-t{i}"))
-                    .size(1., GRAPH_H)
+                    .size(2., h)
                     .absolute(x, 0.)
-                    .fill(theme::warn())
+                    .fill(color)
+                    .a11y_hidden(),
+            );
+            let lx = (x + 4.).min(w - 64.);
+            g = g.child(
+                el().key(format!("live-t{i}-label"))
+                    .absolute(lx, 18.)
+                    .child(text(format!("{name} {c}°")).font(axis).color(color))
                     .a11y_hidden(),
             );
         }
     }
     // The points themselves: 16 pt knobs with a drag gesture each.
     for i in 0..s.curve.len() {
-        let (px, py) = (graph_x(s.curve[i][0] as f32), graph_y(s.curve[i][1] as f32));
+        let (px, py) = (
+            graph_x(s.curve[i][0] as f32, w),
+            graph_y(s.curve[i][1] as f32, h),
+        );
         g = g.child(
             el().key(format!("point{i}"))
                 .role("slider")
@@ -516,10 +550,8 @@ pub fn curve_graph(s: &Panel) -> El {
                         Phase::Move => {
                             let start_t = (d.data / 256.).floor();
                             let start_d = d.data - start_t * 256.;
-                            let nt =
-                                start_t + (d.x - d.start_x) / ((GRAPH_W - 2. * GRAPH_PAD) / 90.);
-                            let nd =
-                                start_d - (d.y - d.start_y) / ((GRAPH_H - 2. * GRAPH_PAD) / 100.);
+                            let nt = start_t + (d.x - d.start_x) / ((w - 2. * GRAPH_PAD) / 90.);
+                            let nd = start_d - (d.y - d.start_y) / ((h - 2. * GRAPH_PAD) / 100.);
                             // Read the neighbours' current values, not a stale copy.
                             let cur = s.curve;
                             s.curve[i] = clamp_curve_point(&cur, i, nt, nd);
@@ -619,4 +651,24 @@ pub fn sparkline(key: &str, values: &[f32], max: f32, color: Color) -> El {
 #[allow(dead_code)]
 fn _cx_used(cx: &Cx<Panel>) -> bool {
     cx.system_dark()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::legend_ink;
+    use crate::theme;
+
+    #[test]
+    fn white_at_full_brightness_gets_dark_legends() {
+        // The exact case in the Lighting snapshot defect: #ffffff at 100%.
+        assert_eq!(legend_ink(255, 255, 255, 1.0), theme::black());
+    }
+
+    #[test]
+    fn saturated_and_dim_glows_keep_light_legends() {
+        assert_eq!(legend_ink(0, 102, 255, 1.0), theme::white());
+        assert_eq!(legend_ink(255, 255, 255, 0.0), theme::faint());
+        // White but dimmed to a quarter: rendered cap is dark, light ink wins.
+        assert_eq!(legend_ink(255, 255, 255, 0.25), theme::white());
+    }
 }

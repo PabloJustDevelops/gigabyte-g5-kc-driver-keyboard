@@ -320,6 +320,15 @@ impl Panel {
             .ok()
             .map(|f| f.custom_curve.clone())
             .unwrap_or_else(|| vec![[50, 25], [65, 40], [75, 60], [85, 80], [95, 100]]);
+        // Seed the manual slider with the daemon's own setpoint when it is
+        // in manual mode; the fixed 50 it had before disagreed with the
+        // 83% reading the Live card showed.
+        let duty_seed = fan
+            .as_ref()
+            .ok()
+            .and_then(|f| f.manual_duty)
+            .map(f32::from)
+            .unwrap_or(50.);
         let mut curve: [Point; 5] = [[50, 25], [65, 40], [75, 60], [85, 80], [95, 100]];
         for (i, point) in custom.iter().take(5).enumerate() {
             curve[i] = [point[0].min(110), point[1].min(100)];
@@ -341,7 +350,7 @@ impl Panel {
             fan_error: None,
             watchdog: None,
             history,
-            duty: 50.,
+            duty: duty_seed,
             curve,
             curve_dirty: false,
             curve_drag: None,
